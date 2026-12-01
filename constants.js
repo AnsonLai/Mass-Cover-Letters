@@ -25,14 +25,13 @@ export const STORAGE_KEYS = {
 };
 
 export const GEMINI_MODEL_OPTIONS = [
-  { value: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash (More Awareness)' },
-  { value: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro (Better Writing Style)' },
-  { value: 'gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro Preview (Experimental)' },
-  { value: 'gemini-4-carbon', label: 'Gemini 4 Carbon (Very Expensive)' },
+  { value: 'gemini-4-neon', label: 'Gemini 4 Neon (Most Capable / Expensive)' },
+  { value: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (Default)' },
+  { value: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash (Slightly Cheaper)' },
   { value: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite (Cheapest)' }
 ];
 
-export const DEFAULT_GEMINI_MODEL = GEMINI_MODEL_OPTIONS[0].value;
+export const DEFAULT_GEMINI_MODEL = 'gemini-4-hydrogen';
 
 export const ALLOWED_HIGHLIGHT_COLORS = ['yellow', 'green', 'cyan', 'magenta', 'blue', 'red'];
 

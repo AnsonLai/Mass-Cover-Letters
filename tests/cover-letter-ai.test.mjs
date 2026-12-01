@@ -11,16 +11,16 @@ import {
   parseTailoringPayload,
   validateGeminiApiKey
 } from '../cover-letter-ai.js';
-import { DEFAULT_GEMINI_MODEL, MAX_PROMPT_GUIDANCE_CHARS } from '../constants.js';
+import { DEFAULT_GEMINI_MODEL, GEMINI_MODEL_OPTIONS, MAX_PROMPT_GUIDANCE_CHARS } from '../constants.js';
 
 test('prompt settings restore legacy preferences and bound malformed or oversized guidance', () => {
-  assert.deepEqual(normalizePromptSettings({ model: 'gemini-2.5-pro' }), {
-    model: 'gemini-2.5-pro', voice: '', extraGuidance: ''
+  assert.deepEqual(normalizePromptSettings({ model: 'gemini-4-neon' }), {
+    model: 'gemini-4-neon', voice: '', extraGuidance: ''
   });
   const normalized = normalizePromptSettings({ voice: {}, extraGuidance: 'x'.repeat(5000) });
   assert.equal(normalized.voice, '');
   assert.equal(normalized.extraGuidance.length, MAX_PROMPT_GUIDANCE_CHARS);
-  const saved = { model: 'gemini-2.5-pro', voice: '', extraGuidance: 'Warm tone.\nMention “leadership” when relevant.' };
+  const saved = { model: 'gemini-4-neon', voice: '', extraGuidance: 'Warm tone.\nMention “leadership” when relevant.' };
   assert.deepEqual(normalizePromptSettings(JSON.parse(JSON.stringify(saved))), saved);
 });
 
@@ -99,8 +99,16 @@ test('buildUserSettingsPromptBlock includes voice and extra guidance', () => {
 });
 
 test('normalizeGeminiModel keeps supported values and falls back for unknown values', () => {
-  assert.equal(normalizeGeminiModel('gemini-2.5-pro'), 'gemini-2.5-pro');
-  assert.equal(normalizeGeminiModel('gemini-4-carbon'), 'gemini-4-carbon');
+  assert.equal(DEFAULT_GEMINI_MODEL, 'gemini-4-hydrogen');
+  assert.deepEqual(
+    GEMINI_MODEL_OPTIONS.map(option => option.value),
+    ['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite']
+  );
+  assert.equal(normalizeGeminiModel('gemini-4-neon'), 'gemini-4-neon');
+  assert.equal(normalizeGeminiModel('gemini-4-hydrogen'), 'gemini-4-hydrogen');
+  assert.equal(normalizeGeminiModel('gemini-4-carbon'), DEFAULT_GEMINI_MODEL);
+  assert.equal(normalizeGeminiModel('gemini-2.5-pro'), DEFAULT_GEMINI_MODEL);
+  assert.equal(normalizeGeminiModel('gemini-3.1-pro-preview'), DEFAULT_GEMINI_MODEL);
   assert.equal(normalizeGeminiModel('unknown'), DEFAULT_GEMINI_MODEL);
 });
 
@@ -117,8 +125,8 @@ test('validateGeminiApiKey performs a lightweight Gemini API call', async () => 
       async json() {
         return {
           models: [
-            { name: 'models/gemini-2.5-flash' },
-            { name: 'models/gemini-2.5-pro' }
+            { name: 'models/gemini-4-hydrogen' },
+            { name: 'models/gemini-4-neon' }
           ]
         };
       }
@@ -127,11 +135,11 @@ test('validateGeminiApiKey performs a lightweight Gemini API call', async () => 
 
   const result = await validateGeminiApiKey({
     apiKey: 'AIza-test-key',
-    model: 'gemini-2.5-pro',
+    model: 'gemini-4-neon',
     fetchFn
   });
 
-  assert.equal(result.model, 'gemini-2.5-pro');
+  assert.equal(result.model, 'gemini-4-neon');
   assert.equal(result.selectedModelAvailable, true);
   assert.equal(result.availableModelCount, 2);
   assert.equal(capturedMethod, 'GET');
@@ -157,18 +165,18 @@ test('validateGeminiApiKey retries transient 503 responses before succeeding', a
       ok: true,
       status: 200,
       async json() {
-        return { models: [{ name: 'models/gemini-2.5-pro' }] };
+        return { models: [{ name: 'models/gemini-4-hydrogen' }] };
       }
     };
   };
 
   const result = await validateGeminiApiKey({
     apiKey: 'AIza-test-key',
-    model: 'gemini-2.5-pro',
+    model: 'gemini-4-hydrogen',
     fetchFn
   });
 
   assert.equal(calls, 2);
-  assert.equal(result.model, 'gemini-2.5-pro');
+  assert.equal(result.model, 'gemini-4-hydrogen');
   assert.equal(result.selectedModelAvailable, true);
 });
