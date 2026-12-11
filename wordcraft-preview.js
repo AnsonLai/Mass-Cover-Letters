@@ -1,4 +1,4 @@
-import { createWordcraftSession } from './wordcraft-session.js?v=2026-11-10-state-ownership';
+import { createWordcraftSession } from './wordcraft-session.js?v=2026-12-11-atomic';
 
 const editors = new WeakMap();
 const REQUIRED_APIS = ['wordcraftLoad', 'wordcraftSnapshot', 'wordcraftAcknowledgeSave', 'wordcraftState'];

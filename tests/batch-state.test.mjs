@@ -54,6 +54,17 @@ test('unknown warnings and validation errors remain actionable without exposing 
   assert.deepEqual(getEditFeedback({}), { messages: [], details: '' });
 });
 
+test('a failed rerun retains its saved result status and reports the failed attempt after restore', () => {
+  const job = normalizePersistedJob({
+    status: 'partial', generatedMode: 'track', lastAttemptError: 'Storage is full'
+  });
+  assert.equal(job.status, 'partial');
+  assert.equal(job.lastAttemptError, 'Storage is full');
+  const feedback = getEditFeedback(job);
+  assert.match(feedback.messages.join(' '), /previous saved documents are available/);
+  assert.match(feedback.details, /Storage is full/);
+});
+
 test('createCoverLetterJob trims fields and initializes runtime state', () => {
   const job = createCoverLetterJob({
     company: '  Amazon  ',

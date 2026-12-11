@@ -1,4 +1,4 @@
-import { createDocumentStore } from '../document-store.js?v=2026-10-12-drafts-ready';
+import { createDocumentStore } from '../document-store.js?v=2026-12-11-atomic';
 const store = await createDocumentStore({ name: document.documentElement.dataset.documentStore });
 if (!await store.getJson('session:state')) {
   const a = await (await fetch('./tests/fixtures/wordcraft-export-a.docx')).blob();
@@ -14,4 +14,4 @@ if (!await store.getJson('session:state')) {
   }
   await store.putJson('session:state', { baseDocument: { fileName: 'sample-base.docx' }, resumeDocument: { fileName: 'sample-resume.docx' }, jobs, selectedJobId: 'a', previewType: 'coverLetter', sampleDocuments: [] });
 }
-await import('../main.js?v=2026-11-10-state-ownership');
+await import('../main.js?v=2026-12-11-atomic');

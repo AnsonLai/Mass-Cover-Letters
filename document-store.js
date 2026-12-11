@@ -18,12 +18,51 @@ const DB_VERSION = 1;
 const BLOBS_STORE = 'blobs';
 const JSON_STORE = 'json';
 
+function checkValue(value, check) {
+  return check.field ? value?.[check.field] ?? null : value ?? null;
+}
+
+function conflictError() {
+  const error = new Error('Saved data changed in another tab. Export any open edits through the editor’s File menu, then reload this page.');
+  error.name = 'ConflictError';
+  return error;
+}
+
 function createMemoryStore() {
   const blobMap = new Map();
   const jsonMap = new Map();
 
   return {
     isPersistent: false,
+    async readRecords({ blobs = [], json = [] }) {
+      return {
+        blobs: Object.fromEntries(blobs.map(key => [key, cloneDraftValue(blobMap.get(key) ?? null)])),
+        json: Object.fromEntries(json.map(key => [key, cloneJsonValue(jsonMap.get(key) ?? null)]))
+      };
+    },
+    async atomicUpdate({ checks = [], blobs = [], json = [], remove = [], increment = [], clear = false }) {
+      for (const check of checks) {
+        const values = check.store === 'blobs' ? blobMap : jsonMap;
+        if (checkValue(values.get(check.key), check) !== check.expected) throw conflictError();
+      }
+      // Clone and validate everything before publishing any of the changes.
+      const nextBlobs = clear ? new Map() : new Map(blobMap);
+      const nextJson = clear ? new Map() : new Map(jsonMap);
+      for (const key of remove) { nextBlobs.delete(key); nextJson.delete(key); }
+      for (const [key, value] of blobs) nextBlobs.set(key, cloneDraftValue(value));
+      for (const [key, value] of json) nextJson.set(key, cloneJsonValue(value));
+      const versions = {};
+      for (const key of increment) {
+        const value = jsonMap.get(key);
+        versions[key] = (Number.isSafeInteger(value) && value >= 0 ? value : 0) + 1;
+        nextJson.set(key, versions[key]);
+      }
+      blobMap.clear();
+      jsonMap.clear();
+      for (const [key, value] of nextBlobs) blobMap.set(key, value);
+      for (const [key, value] of nextJson) jsonMap.set(key, value);
+      return versions;
+    },
     close() {},
     async putBlob(key, blob) {
       blobMap.set(String(key), blob);
@@ -108,6 +147,58 @@ function runRemoveRequest(db, key) {
 function createIndexedDbStore(db) {
   return {
     isPersistent: true,
+    async readRecords({ blobs = [], json = [] }) {
+      const tx = db.transaction([BLOBS_STORE, JSON_STORE], 'readonly');
+      const completed = transactionAsPromise(tx);
+      const read = (store, keys) => Promise.all(keys.map(async key => [
+        key, await requestAsPromise(tx.objectStore(store).get(key)) ?? null
+      ])).then(Object.fromEntries);
+      const [blobValues, jsonValues] = await Promise.all([
+        read(BLOBS_STORE, blobs), read(JSON_STORE, json), completed
+      ]);
+      return { blobs: blobValues, json: jsonValues };
+    },
+    async atomicUpdate({ checks = [], blobs = [], json = [], remove = [], increment = [], clear = false }) {
+      const tx = db.transaction([BLOBS_STORE, JSON_STORE], 'readwrite');
+      const completed = transactionAsPromise(tx);
+      const versions = {};
+      let failure;
+      // Queue writes from an IndexedDB callback so the transaction stays active.
+      const requests = [
+        ...checks.map(check => tx.objectStore(check.store === 'blobs' ? BLOBS_STORE : JSON_STORE).get(check.key)),
+        ...increment.map(key => tx.objectStore(JSON_STORE).get(key))
+      ];
+      const write = () => {
+        try {
+          checks.forEach((check, index) => {
+            if (checkValue(requests[index].result, check) !== check.expected) throw conflictError();
+          });
+          if (clear) {
+            tx.objectStore(BLOBS_STORE).clear();
+            tx.objectStore(JSON_STORE).clear();
+          }
+          for (const key of remove) {
+            tx.objectStore(BLOBS_STORE).delete(key);
+            tx.objectStore(JSON_STORE).delete(key);
+          }
+          for (const [key, value] of blobs) tx.objectStore(BLOBS_STORE).put(value, key);
+          for (const [key, value] of json) tx.objectStore(JSON_STORE).put(value, key);
+          increment.forEach((key, index) => {
+            const value = requests[checks.length + index].result;
+            versions[key] = (Number.isSafeInteger(value) && value >= 0 ? value : 0) + 1;
+            tx.objectStore(JSON_STORE).put(versions[key], key);
+          });
+        } catch (error) {
+          failure = error;
+          tx.abort();
+        }
+      };
+      if (requests.length) requests.at(-1).onsuccess = write;
+      else write();
+      try { await completed; }
+      catch (error) { throw failure || error; }
+      return versions;
+    },
     close() { db.close(); },
     async putBlob(key, blob) {
       await runStoreRequest(db, BLOBS_STORE, 'readwrite', store => store.put(blob, String(key)));

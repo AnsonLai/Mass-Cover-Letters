@@ -83,13 +83,73 @@ function mockBridge({ beforeLoad, afterLoad, beforeAck, snapshotBytes } = {}) {
 
 function watchStore(store) {
   const writes = [];
-  const originalPutDraft = store.putDraft.bind(store);
-  store.putDraft = async (key, record) => {
-    writes.push({ key, sourceHash: record.sourceHash, blob: record.blob });
-    return originalPutDraft(key, record);
+  const atomicUpdate = store.atomicUpdate.bind(store);
+  store.atomicUpdate = async update => {
+    for (const [key, record] of update.blobs || []) writes.push({ key, sourceHash: record.sourceHash, blob: record.blob });
+    return atomicUpdate(update);
   };
   return { store, writes };
 }
+
+test('two editors cannot overwrite each other’s saved draft', async () => {
+  const store = await createDocumentStore();
+  await store.putBlob('job', new Blob(['source']));
+  const first = mockBridge();
+  const second = mockBridge();
+  const a = createWordcraftSession({ bridge: first.bridge, store });
+  const b = createWordcraftSession({ bridge: second.bridge, store });
+  await a.open(binding('job', 'source'));
+  await b.open(binding('job', 'source'));
+  first.setState({ ...first.getState(), revision: 2, dirty: true });
+  second.setState({ ...second.getState(), revision: 3, dirty: true });
+  await a.flush({ settle: true });
+  const saved = await store.getDraft(draftKeyFor('job'));
+  await assert.rejects(b.flush({ settle: true }), { name: 'ConflictError' });
+  assert.deepEqual(second.acknowledgements, []);
+  assert.equal(second.getState().dirty, true);
+  assert.equal((await store.getDraft(draftKeyFor('job'))).version, saved.version);
+});
+
+test('a deleted document cannot be resurrected by an open editor', async () => {
+  const store = await createDocumentStore();
+  await store.putBlob('job', new Blob(['source']));
+  const mock = mockBridge();
+  const session = createWordcraftSession({ bridge: mock.bridge, store });
+  await session.open(binding('job', 'source'));
+  mock.setState({ ...mock.getState(), revision: 2, dirty: true });
+  await store.atomicUpdate({
+    remove: ['job', draftKeyFor('job')], increment: [`${draftKeyFor('job')}:source-version`]
+  });
+  await assert.rejects(session.flush({ settle: true }), /removed in another tab/);
+  assert.equal(await store.getDraft(draftKeyFor('job')), null);
+  assert.deepEqual(mock.acknowledgements, []);
+});
+
+test('an application preview cannot open cached bytes for a source removed before loading', async () => {
+  const store = await createDocumentStore();
+  const mock = mockBridge();
+  const session = createWordcraftSession({ bridge: mock.bridge, store });
+  await assert.rejects(session.open({ ...binding('removed', 'cached bytes'), requireStoredSource: true }),
+    /removed in another tab/);
+  assert.deepEqual(mock.loads, []);
+  assert.equal(session.getActiveBinding(), null);
+});
+
+test('byte-identical replacement rejects a pending draft from the old source epoch', async () => {
+  const store = await createDocumentStore();
+  const source = new Blob(['source']);
+  await store.putBlob('job', source);
+  const mock = mockBridge();
+  const session = createWordcraftSession({ bridge: mock.bridge, store });
+  await session.open(binding('job', 'source'));
+  mock.setState({ ...mock.getState(), revision: 2, dirty: true });
+  await store.atomicUpdate({
+    blobs: [['job', source]], increment: [`${draftKeyFor('job')}:source-version`]
+  });
+  await assert.rejects(session.flush({ settle: true }), /replaced in another tab/);
+  assert.equal(await store.getDraft(draftKeyFor('job')), null);
+  assert.deepEqual(mock.acknowledgements, []);
+});
 
 test('rapid A → resume → B opens serialize and keep draft keys isolated', async () => {
   const store = await createDocumentStore();
@@ -129,13 +189,13 @@ test('a superseded open never loads bytes after draft storage responds', async (
   const store = await createDocumentStore();
   const readStarted = deferred();
   const releaseRead = deferred();
-  const getDraft = store.getDraft.bind(store);
-  store.getDraft = async key => {
-    if (key === draftKeyFor('old')) {
+  const readRecords = store.readRecords.bind(store);
+  store.readRecords = async keys => {
+    if (keys.blobs.includes(draftKeyFor('old'))) {
       readStarted.resolve();
       await releaseRead.promise;
     }
-    return getDraft(key);
+    return readRecords(keys);
   };
   const mock = mockBridge();
   const session = createWordcraftSession({ bridge: mock.bridge, store });
@@ -228,9 +288,9 @@ test('storage failure prevents save acknowledgement, switching, and settled flus
   const store = {
     ...baseStore,
     getDraft: baseStore.getDraft.bind(baseStore),
-    putDraft: async (...args) => {
+    atomicUpdate: async (...args) => {
       if (failWrites) throw new Error('storage full');
-      return baseStore.putDraft(...args);
+      return baseStore.atomicUpdate(...args);
     },
     remove: baseStore.remove.bind(baseStore)
   };

@@ -4,6 +4,8 @@ Application Station's `index.html` and `wordcraft-demo.html` share the same app 
 
 The original audit was static. The Node suite passed 86 tests and the standalone runner passed. The browser integration suite was not run. Findings involving interleavings, browser behavior, or injected failures need reproduction before a fix is accepted.
 
+This document preserves the original findings. Completed fixes and their verification are recorded in the [fix plan](frontend-state-fix-plan.md).
+
 ## Generation and storage
 
 | Machine | Variables and valid combinations | Conflicting transitions |

@@ -14,6 +14,8 @@ The native embed build must expose `wordcraftLoad`, `wordcraftSnapshot`, `wordcr
 
 Run automated checks with `node --test tests/*.test.mjs`. These include draft storage, source replacement, serialized switching, save failure/retry, revision acknowledgement, and foreign-document protection.
 
+Run storage failure and two-tab regression checks with `python tests/phase-three-storage.py`. This requires Playwright, Chrome, and the local JSZip dependency used by the Node tests. It uses an isolated browser profile, synthetic documents, and mocked Gemini responses on both app pages. Failures are injected into IndexedDB writes to verify transaction rollback, failed-rerun exports, Accept/Undo recovery, draft acknowledgement, and rejection of conflicting saves.
+
 Browser verification on 2026-10-12 passed all steps above. The four-file ZIP was independently opened and its document XML checked for correct marker routing, restored tracked changes after undo, and byte-for-byte preservation of the untouched resume. All 74 automated tests passed. These synthetic checks cover the integration and export path; they do not establish full formatting fidelity for every Word document.
 
 Pending-edit protection: while editing is enabled, verify closing/reloading warns immediately after typing, including before the autosave poll. Saving/exporting should clear the warning; disabling editing after saving should remove it. Native File Save must not suppress a warning while the app draft is still pending. Cancel navigation when testing so edits remain available. The isolated local `docs/wordcraft-round-trips/app-guard.html` harness probes the parent beforeunload event without navigating or opening a browser dialog.

@@ -1,4 +1,4 @@
-import { sourceFingerprint, readDraftBlob, saveDraft } from './wordcraft-drafts.js?v=2026-10-12-drafts-epoch';
+import { readDraftDocument, saveDraft } from './wordcraft-drafts.js?v=2026-12-11-atomic';
 
 const DOCX_TYPE = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 
@@ -24,7 +24,9 @@ export function createWordcraftSession({ bridge, store, onStatus = () => {} }) {
       const snapshot = await bridge.snapshot(active.filename);
       if (snapshot.documentId !== active.documentId) throw new Error('The editor document changed while saving. Your edits remain open.');
       const blob = new Blob([snapshot.bytes], { type: DOCX_TYPE });
-      await saveDraft(store, active.key, active.sourceHash, blob);
+      const draft = await saveDraft(store, active.key, active.sourceHash, blob, active.draftVersion,
+        active.requireStoredSource || active.sourceStored);
+      active.draftVersion = draft.version;
       // Acknowledge only after the Blob and source fingerprint are stored atomically.
       if (await bridge.acknowledge(snapshot.revision)) {
         active.savedRevision = snapshot.revision;
@@ -48,18 +50,23 @@ export function createWordcraftSession({ bridge, store, onStatus = () => {} }) {
         if (!isCurrent()) return false;
         try {
           await flushCurrent({ settle: true, allowCleanExternal: true });
-          const sourceHash = await sourceFingerprint(store, binding.key, binding.sourceBlob);
+          const { sourceHash, blob, draftVersion, sourceStored } = await readDraftDocument(store, binding.key, binding.sourceBlob);
+          if (binding.requireStoredSource && !sourceStored) {
+            throw new Error('This document was removed in another tab. Reload the application list.');
+          }
           if (!isCurrent()) return false;
           if (active?.key === binding.key && active.sourceHash === sourceHash) {
+            if (active.draftVersion !== draftVersion) {
+              throw new Error('This document was edited in another tab. Export any open edits through the editor’s File menu, then reload.');
+            }
             active.jobId = binding.jobId;
             active.previewType = binding.previewType;
             return true;
           }
-          const blob = await readDraftBlob(store, binding.key, binding.sourceBlob);
           const bytes = new Uint8Array(await blob.arrayBuffer());
           if (!isCurrent()) return false;
           const loaded = await bridge.load(binding.filename, bytes);
-          active = { ...binding, sourceHash, savedRevision: loaded.revision, documentId: loaded.documentId };
+          active = { ...binding, sourceHash, draftVersion, sourceStored, savedRevision: loaded.revision, documentId: loaded.documentId };
           onStatus('ready');
           return true;
         } catch (error) { onStatus('error', error); throw error; }

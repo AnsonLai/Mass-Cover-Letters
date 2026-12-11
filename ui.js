@@ -298,10 +298,16 @@ export function getEditFeedback(job) {
   const warnings = getReportableEditWarnings(job);
   const validationError = String(job?.validationError || '').trim();
   const messages = [];
+  if (job?.lastAttemptError) {
+    messages.push(['done', 'partial'].includes(job.status)
+      ? 'The latest generation attempt failed. The previous saved documents are available to review and export.'
+      : 'Generation failed. Retry when the issue is resolved.');
+  }
   if (failures.length) messages.push(`${failures.length} edit${failures.length === 1 ? '' : 's'} could not be applied. Review the document before exporting.`);
   if (validationError) messages.push('The document needs a compatibility review before exporting. Check the preview and technical details below.');
   if (warnings.length) messages.push('Some edits need a closer look. Review the document before exporting; technical details are available below.');
   const details = [];
+  if (job?.lastAttemptError) details.push(`Latest generation attempt:\n${job.lastAttemptError}`);
   if (failures.length) details.push(`Edits not applied:\n- ${failures.join('\n- ')}`);
   if (validationError) details.push(`Document validation:\n${validationError}`);
   if (warnings.length) details.push(`Edit warnings:\n- ${warnings.join('\n- ')}`);

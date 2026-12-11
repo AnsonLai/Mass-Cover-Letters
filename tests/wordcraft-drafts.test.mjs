@@ -119,7 +119,8 @@ test('missing drafts return the source and failed writes propagate', async () =>
   assert.equal(await readDraftBlob(store, 'missing', source), source);
 
   const failingStore = {
-    putDraft: async () => { throw new Error('storage full'); }
+    ...store,
+    atomicUpdate: async () => { throw new Error('storage full'); }
   };
   await assert.rejects(saveDraft(failingStore, 'source', 'hash', new Blob(['draft'])), /storage full/);
 });

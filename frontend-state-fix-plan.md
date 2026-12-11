@@ -4,8 +4,8 @@ Use the [state machine audit](frontend-state-audit.md) as the inventory. For eac
 
 ## Status
 
-- **Complete:** Phase 1's five isolated fixes and phase 2's generation, preview, key validation, and generation-time mutation fixes.
-- **Next:** Inject result and draft write failures and decide how the last committed result should behave after a failed rerun.
+- **Complete:** Phases 1–3, including atomic document writes, failed-rerun recovery, and conflict detection across tabs.
+- **Next:** Revisit the remaining audit findings individually, starting with any reproducible data loss or blocked actions.
 
 ## 1. Isolated fixes completed
 
@@ -28,10 +28,20 @@ Use `node --test tests/*.test.mjs` and `node tests/run-tests.mjs` after each cha
 3. **Key validation ownership.** A stale validation previously overwrote a subsequently saved key. Only the current request can now commit validation status. Chrome verified out-of-order saves, clearing while pending, failed revalidation, and changing models mid-request.
 4. **Generation inputs and document mutations.** Each run uses a fixed job list, source documents, and settings snapshot. Uploads, removals, and result mutations are blocked while generation owns the app. New jobs can be added and stay queued for the next run. Chrome checked Clear Applications, a source upload, a mode change, and an addition while a batch was waiting for mocked responses.
 
-The controlled Chrome checks passed on both entry pages with synthetic documents and mocked Gemini, the standard renderer, and the WordCraft bridge. The Node suite passed 89 tests and the standalone runner passed. Cross-tab and interrupted-write behavior remain in phase 3.
+The controlled Chrome checks passed on both entry pages with synthetic documents and mocked Gemini, the standard renderer, and the WordCraft bridge. The Node suite passed 89 tests and the standalone runner passed.
 
-## 3. Resolve result and draft consistency before changing storage
+## 3. Result and draft consistency completed
 
-Inject failures between each result, details, backup, epoch, and snapshot write. Reload after each failure and compare what the queue, preview, and export report. Repeat across two tabs and during Accept, Undo, and rerun. Decide whether a failed rerun keeps the previous committed result available, then apply that rule consistently to all three surfaces. Scope any transaction or versioning change to the invariants demonstrated by those tests.
+The previous implementation left a newly written letter and epoch alongside the old resume after an injected resume-write failure. The baseline Chrome test reproduced this on both entry pages.
+
+- Results, details, session metadata, backups, draft removal, and source epochs now commit in one transaction. Uploads, sample changes, application removal, and reset use the same transaction API. The memory adapter also validates every change before publishing it.
+- A failed or interrupted rerun retains the previous committed documents, mode, counts, and Undo backup. A persisted attempt error explains the failure. A successful rerun replaces the documents and clears stale drafts, backups, and attempt errors together.
+- Session writes check the revision loaded by the tab. Draft saves check both source identity and the previously observed draft version. Conflicting changes are rejected with recovery instructions. Tabs do not merge conflicting edits automatically.
+- Editor saves are acknowledged only after the draft transaction succeeds. Removed files retain source epochs so an old editor cannot recreate their drafts. Reset clears records transactionally even when another tab has the database open.
+- Export reads the documents and applicable drafts from one consistent snapshot. Restore checks result and backup availability. Document mutations keep editing paused until their writes finish.
+
+Verification uses synthetic DOCX fixtures and mocked Gemini responses. The persistent browser regression suite is `python tests/phase-three-storage.py`, requiring Playwright, Chrome, and the local JSZip dependency already used by the Node tests. Its `--baseline` option serves the previous commit to demonstrate the original partial write.
+
+Chrome checks on both entry pages cover failures at the letter, resume, details, epoch, and snapshot writes, Accept and Undo failures at their corresponding writes or backup deletion, reload and byte-for-byte export of the old files, network failure followed by successful regeneration, parallel worker commits, interrupted reruns, conflicting generation and draft saves across tabs, a new manual draft during generation, and reset with another tab open. Additional Chrome checks verified upload rollback/retry and failure partway through a sample import. The Node suite passed 96 tests and the standalone runner passed.
 
 Cover the remaining lower-priority findings in the audit after the steps above. Prioritize reproducible data loss, wrong documents, blocked actions, or misleading success messages. Leave cache churn, benign stale callbacks, and other cosmetic states for later unless a reproduction shows a user-visible effect.
