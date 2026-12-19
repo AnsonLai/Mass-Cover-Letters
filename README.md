@@ -35,6 +35,10 @@ Upload a resume or letter, then paste one question per line in **Application Que
 
 Questions and edited answers save in this browser for each job. If you start without a job, your draft moves to the first job you add. Removing that job also deletes its draft after confirmation. If another tab changes the source documents, reload before generating again.
 
+Choose **Save for reuse** after checking an answer and filling in its bracketed prompts. This saves a separate copy in this browser. Later edits and deleting the original job leave the saved copy intact. Open **Saved answers** under **Optional Sample Letters** to review or remove it. **Clear Sample Letters** removes uploaded letters only.
+
+Optional examples are selected in the browser for each job or set of questions. The app stores sample text and saved answers in IndexedDB and builds a local BM25 search index when needed. Small collections fit in full. For larger collections, the app selects up to 10,000 characters of excerpts across the questions, excluding duplicate passages. Gemini receives selected text during generation. Searching requires no embedding service or additional API calls.
+
 ## Typical Workflow
 
 - Add multiple job descriptions.

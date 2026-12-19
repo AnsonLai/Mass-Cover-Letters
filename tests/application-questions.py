@@ -75,6 +75,9 @@ def run(browser):
     start()
     answer(calls.pop())
     expect(page.locator("#onboardingHint")).to_contain_text("4/4")
+    save = page.locator(".answer-save-button").last
+    expect(save).to_be_disabled()
+    expect(page.locator("#savedAnswersPanel")).to_be_hidden()
     prompt = "[How did you lead the team?]"
     expect(page.locator(".answer-highlights mark")).to_have_text(prompt)
     page.get_by_role("button", name="Fill in detail").click()
@@ -82,9 +85,15 @@ def run(browser):
     page.keyboard.insert_text("I assigned shifts.")
     expect(page.locator(".answer-highlights mark")).to_have_count(0)
     expect(page.locator(".question-results textarea").last).to_have_value("I assigned shifts.")
+    expect(save).to_be_enabled()
+    save.click()
+    expect(save).to_have_text("✓ Saved")
+    expect(page.locator("#savedAnswersPanel summary")).to_have_text("Saved answers (1)")
     field.fill(EDIT)
     page.reload()
     expect(field).to_have_value(EDIT)
+    expect(save).to_be_disabled()
+    expect(save).to_have_text("✓ Saved")
     dialogs = []
     def dismiss(dialog):
         dialogs.append(dialog.message)
@@ -127,6 +136,8 @@ def run(browser):
     assert all("JOB_A_ORIGINAL" in sources[key] for key in ("currentCoverLetter", "currentResume"))
     assert all("JOB_B_ORIGINAL" in sources[key] for key in ("coverLetter", "resume"))
     assert "JOB_A_ORIGINAL" in sources["sampleLetters"][0]
+    assert sources["savedAnswers"] == ["I assigned shifts."]
+    assert EDIT not in sources["savedAnswers"]
     request.fulfill(status=400, json={"error": {"message": "mock error"}})
     expect(status).to_contain_text("400")
 
@@ -176,6 +187,50 @@ def run(browser):
     page.reload()
     expect(question).to_have_value("")
     expect(field).to_have_count(0)
+    # A reusable answer is an independent copy, separate from the job and uploads.
+    page.click("#clearSamplesBtn")
+    expect(page.locator("#clearSamplesBtn")).to_be_disabled()
+    page.reload()
+    # Both tailoring requests use the saved evidence. The old question is local only.
+    page.click("#previewCoverLetterBtn")
+    page.fill("#jobDescriptionInput", "Lead a team and assign shifts.")
+    page.click("#addJobBtn")
+    expect(page.locator(".job-item-main")).to_have_count(1)
+    page.click("#runSelectedBtn")
+    expect(page.locator("#runSelectedBtn")).to_be_disabled()
+    for _ in range(100):
+        if len(calls) == 2:
+            break
+        page.wait_for_timeout(50)
+    assert len(calls) == 2
+    for _ in range(2):
+        route = calls.pop()
+        text = route.request.post_data_json["contents"][0]["parts"][0]["text"]
+        assert "I assigned shifts." in text and "Leadership?" not in text
+        route.fulfill(json={"candidates": [{"content": {"parts": [{"text": json.dumps({
+            "recommendation": "Mock output", "operations": []
+        })}]}}]})
+    expect(page.locator("#runSelectedBtn")).to_be_enabled()
+    page.click("#previewQuestionsBtn")
+    page.click("#savedAnswersPanel summary")
+    expect(page.locator("#savedAnswersPanel li")).to_have_count(1)
+    question.fill(QUESTIONS)
+    start()
+    request = calls.pop()
+    sources = json.loads(request.request.post_data_json["contents"][0]["parts"][0]["text"])
+    assert sources["savedAnswers"] == ["I assigned shifts."] and sources["sampleLetters"] == []
+    answer(request, "I assigned shifts.")
+    expect(page.locator(".answer-save-button").first).to_be_disabled()
+    page.click("#savedAnswersPanel button")
+    expect(page.locator("#savedAnswersPanel")).to_be_hidden()
+    expect(page.locator(".answer-save-button").first).to_be_enabled()
+    page.reload()
+    start()
+    request = calls.pop()
+    sources = json.loads(request.request.post_data_json["contents"][0]["parts"][0]["text"])
+    assert sources["savedAnswers"] == []
+    answer(request)
+    expect(submit).to_be_enabled()
     assert not errors, errors
     context.close()
 

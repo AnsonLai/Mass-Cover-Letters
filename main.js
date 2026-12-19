@@ -16,7 +16,7 @@ import {
   normalizeGeminiModel,
   normalizePromptSettings,
   validateGeminiApiKey
-} from './cover-letter-ai.js?v=question-evidence';
+} from './cover-letter-ai.js?v=saved-answers';
 import {
   acceptAllTrackedChangesInZip,
   applyOperationsInBatches,
@@ -38,7 +38,9 @@ import {
 } from './document-store.js?v=2026-12-11-atomic';
 import { readDraftBlob, readDocuments, documentChecks, draftKeyFor } from './wordcraft-drafts.js?v=2026-12-11-atomic';
 import { createTailoringSourceCache } from './tailoring-source-cache.js';
-import { questionKey, questionCheck, saveQuestionDraft, questionContext, readQuestionSources } from './question-drafts.js';
+import { attachAnswerSave } from './answer-save.js';
+import { createSampleSearch, retrieveJobSamples, sameAnswer, sampleTextKey, SAVED_ANSWERS_KEY } from './experience-bank.js';
+import { questionKey, questionCheck, saveQuestionDraft, questionContext, readQuestionSources } from './question-drafts.js?v=saved-answers';
 import {
   isTourActive,
   startGuidedTour
@@ -59,7 +61,7 @@ import {
   hideProgressStrip,
   setStatusBanner,
   showToast
-} from './ui.js?v=application-questions';
+} from './ui.js?v=saved-answers';
 
 const AUTHOR_NAME = 'Application Station';
 const RUN_ALL_CONCURRENCY = 2;
@@ -176,6 +178,7 @@ async function setEditorEditingEnabled(refs, enabled) {
 const ONBOARDING_STEPS = ['api', 'docs', 'job', 'generate'];
 
 const state = createAppState();
+const sampleSearch = createSampleSearch();
 
 function createAppState() {
   return {
@@ -196,6 +199,7 @@ function createAppState() {
       paragraphs: []
     },
     sampleDocuments: [],
+    savedAnswers: [],
     jobs: [],
     selectedJobId: null,
     previewType: 'coverLetter',
@@ -983,7 +987,7 @@ function getOnboardingProgress(refs) {
   const draft = questionDrafts.get(getSelectedJob()?.id ?? null);
   const steps = {
     api: isApiValidated,
-    docs: hasBaseDocument() || (questions && (hasResumeDocument() || state.sampleDocuments.length > 0)),
+    docs: hasBaseDocument() || (questions && (hasResumeDocument() || state.sampleDocuments.length > 0 || state.savedAnswers.length > 0)),
     job: questions ? hasQuestions(draft) : state.jobs.length > 0,
     generate: questions ? Boolean(draft?.data.items?.length) : hasCompletedJobs()
   };
@@ -1358,8 +1362,58 @@ function createAnswerEditor(field, tools) {
   return editor;
 }
 
+async function saveCompletedAnswer(refs, question, answer) {
+  if (!state.store.isPersistent) throw new Error('Browser storage is unavailable. Copy this answer before leaving.');
+  if (!answer.trim() || /[\[\]]/.test(answer)) throw new Error('Finish the answer before saving.');
+  if (pendingDocumentMutations) throw new Error('Finish the current document change and try again.');
+  const entry = { id: crypto.randomUUID(), question, answer };
+  await persistSessionState({
+    changeAnswers: items => items.some(item => sameAnswer(item.answer, answer)) ? items : [...items, entry]
+  });
+  renderUi(refs);
+}
+
+function renderSavedAnswers(refs) {
+  const panel = refs.savedAnswersPanel;
+  panel.hidden = !state.savedAnswers.length;
+  const version = state.savedAnswers.map(item => item.id).join(',');
+  if (panel.dataset.version === version) return;
+  panel.dataset.version = version;
+  panel.querySelector('summary').textContent = `Saved answers (${state.savedAnswers.length})`;
+  const list = panel.querySelector('ul');
+  list.replaceChildren(...state.savedAnswers.map((item, index) => {
+    const row = document.createElement('li');
+    const question = document.createElement('strong');
+    question.textContent = item.question;
+    const text = document.createElement('p');
+    text.textContent = item.answer;
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'secondary-btn mini-btn';
+    remove.textContent = 'Remove answer';
+    remove.setAttribute('aria-label', `Remove saved answer for ${item.question}`);
+    remove.addEventListener('click', async () => {
+      if (!confirm('Remove this answer from future applications? Your draft will stay unchanged.')) return;
+      remove.disabled = true;
+      try {
+        await persistSessionState({ changeAnswers: items => items.filter(entry => entry.id !== item.id) });
+        renderUi(refs);
+        const next = list.children[index] || list.lastElementChild;
+        (next?.querySelector('button') || refs.samplesDropZone).focus();
+        showToast(refs, 'Saved answer removed.', 'success');
+      } catch (error) {
+        remove.disabled = false;
+        showToast(refs, error.name === 'ConflictError' ? 'Another tab made changes. Reload before removing this answer.' : 'Could not remove the saved answer.', 'error');
+      }
+    });
+    row.append(question, text, remove);
+    return row;
+  }));
+}
+
 function renderAnswerFields(draft) {
   const { form, data } = draft;
+  draft.saveControls = [];
   const items = data.items || [];
   form.querySelector('.question-results').replaceChildren(...items.map(({ question, answer }, index) => {
     const section = document.createElement('section');
@@ -1397,6 +1451,11 @@ function renderAnswerFields(draft) {
       }
     });
     tools.append(feedback, copy);
+    draft.saveControls.push(attachAnswerSave({
+      field, tools, question,
+      isSaved: (_, text) => state.savedAnswers.some(item => sameAnswer(item.answer, text)),
+      save: (prompt, text) => saveCompletedAnswer(draft.refs, prompt, text)
+    }));
     section.append(label, tools);
     return section;
   }));
@@ -1457,6 +1516,7 @@ function renderQuestionForm(refs, job) {
   if (!draft.form) {
     const form = refs.questionsTemplate.content.querySelector('form').cloneNode(true);
     draft.form = form;
+    draft.refs = refs;
     draft.notice = document.createElement('small');
     draft.notice.className = 'muted';
     draft.notice.setAttribute('aria-live', 'polite');
@@ -1480,6 +1540,8 @@ function renderQuestionForm(refs, job) {
   if (hasBaseDocument()) sources.push('Cover letter');
   const samples = state.sampleDocuments.length;
   if (samples) sources.push(`${samples} sample letter${samples === 1 ? '' : 's'}`);
+  if (state.savedAnswers.length) sources.push('Saved answers');
+  for (const refresh of draft.saveControls) refresh();
   if (job && ['done', 'partial'].includes(job.status)) sources.push('Tailored documents');
   if (job) sources.push('Job context');
   const list = draft.form.querySelector('.question-sources');
@@ -1548,7 +1610,7 @@ async function draftAnswers(refs, draft) {
   status.textContent = 'Drafting answers…';
   try {
     const snapshot = await readSources();
-    const sampleLettersText = state.sampleDocuments.map(doc => getContextText(doc.paragraphs));
+    const { sampleLettersText, savedAnswers } = sampleSearch(state.sampleDocuments, state.savedAnswers)(questions);
     const [baseLetterText, resumeText, currentCoverLetter, currentResume] = await Promise.all(questionSources.map(async source => {
       const blob = snapshot.documents[source].blob;
       return blob ? getContextText((await tailoringSources.prepare(source, blob)).paragraphs) : '';
@@ -1558,7 +1620,7 @@ async function draftAnswers(refs, draft) {
     ensureCurrent(snapshot);
     const answers = await generateApplicationAnswers({
       questions, job, apiKey, promptSettings, baseLetterText, resumeText, sampleLettersText,
-      currentCoverLetter, currentResume
+      currentCoverLetter, currentResume, savedAnswers
     });
     const latest = await readSources();
     ensureCurrent(snapshot);
@@ -1594,9 +1656,9 @@ function renderUi(refs) {
       else sessionStorage.removeItem(questionSelectionKey());
     } catch { /* Selection is optional. Drafts are saved separately. */ }
   }
-  const sourceCount = Number(hasBaseDocument()) + Number(hasResumeDocument()) + state.sampleDocuments.length;
+  const sourceCount = Number(hasBaseDocument()) + Number(hasResumeDocument()) + state.sampleDocuments.length + state.savedAnswers.length;
   renderSelectedJob(refs, selectedJob, { editing: state.editingJobMetaId === selectedJob?.id, questions, sourceCount });
-  refs.questionSetupBtn.textContent = sourceCount ? `Documents (${sourceCount}) and jobs` : 'Upload documents or add a job';
+  refs.questionSetupBtn.textContent = sourceCount ? `Sources (${sourceCount}) and jobs` : 'Upload documents or add a job';
   setPreviewModeChip(refs, selectedJob);
   setPreviewTypeButtons(refs, state.previewType);
   for (const id of questionDrafts.keys()) {
@@ -1626,6 +1688,7 @@ function renderUi(refs) {
   refs.baseDropZone.classList.toggle('has-file', Boolean(state.baseDocument.fileName));
   refs.resumeDropZone.classList.toggle('has-file', Boolean(state.resumeDocument.fileName));
   refs.samplesDropZone.classList.toggle('has-file', state.sampleDocuments.length > 0);
+  renderSavedAnswers(refs);
 
   refreshMascotDock();
 
@@ -1696,9 +1759,16 @@ function createSessionSnapshot(current) {
   };
 }
 
-async function persistSessionState({ changes = {}, jobUpdates = [], checks = [], blobs = [], json = [], remove = [], increment = [], clear = false } = {}) {
+async function persistSessionState({ changes = {}, jobUpdates = [], checks = [], blobs = [], json = [], remove = [], increment = [], clear = false, changeAnswers } = {}) {
   if (!state.store) return;
   const write = sessionWriteQueue.then(async () => {
+    // Apply rapid saves against the last committed set, not a stale click-time copy.
+    if (changeAnswers) {
+      const savedAnswers = changeAnswers(state.savedAnswers);
+      if (savedAnswers === state.savedAnswers) return;
+      changes = { ...changes, savedAnswers };
+      json = [...json, [SAVED_ANSWERS_KEY, savedAnswers]];
+    }
     const current = { ...state, ...changes };
     current.jobs = current.jobs.map(job => jobUpdates.find(update => update.id === job.id) || job);
     const snapshot = createSessionSnapshot(current);
@@ -1740,7 +1810,9 @@ async function restoreSessionState() {
       ...state.jobs.flatMap(job => [job.storage.resultKey, job.storage.resumeResultKey,
         getAcceptBackupKey(job.storage.resultKey), getAcceptBackupKey(job.storage.resumeResultKey)])
     ],
-    json: [SESSION_STATE_KEY]
+    json: [SESSION_STATE_KEY, SAVED_ANSWERS_KEY, ...(Array.isArray(snapshot.sampleDocuments) ? snapshot.sampleDocuments : []).map(
+      sample => sampleTextKey(sample.storageKey || buildSampleSourceKey(sample.id))
+    )]
   });
   if ((restored.json[SESSION_STATE_KEY]?.revision ?? null) !== sessionRevision) {
     throw new Error('Saved applications changed while loading. Reload this page.');
@@ -1782,6 +1854,7 @@ async function restoreSessionState() {
     }
   }
 
+  state.savedAnswers = restored.json[SAVED_ANSWERS_KEY] || [];
   state.sampleDocuments = [];
   for (const rawSample of Array.isArray(snapshot.sampleDocuments) ? snapshot.sampleDocuments : []) {
     const sampleId = String(rawSample?.id || createJobId());
@@ -1791,12 +1864,12 @@ async function restoreSessionState() {
     if (!sampleBlob) continue;
 
     try {
-      const paragraphs = await loadParagraphsFromBlob(sampleBlob, fileName);
+      const text = restored.json[sampleTextKey(storageKey)] ?? sampleText(await loadParagraphsFromBlob(sampleBlob, fileName));
       state.sampleDocuments.push({
         id: sampleId,
         fileName,
         storageKey,
-        paragraphs
+        text
       });
     } catch (error) {
       console.warn('[Application Station] Failed to restore sample letter:', error?.message || String(error));
@@ -1812,6 +1885,7 @@ async function restoreSessionState() {
       state.baseDocument.fileName
       || state.resumeDocument.fileName
       || state.sampleDocuments.length > 0
+      || state.savedAnswers.length > 0
       || state.jobs.length > 0
     ),
     jobCount: state.jobs.length
@@ -2012,7 +2086,7 @@ async function clearAllData() {
   await persistSessionState({
     clear: true,
     changes: {
-      jobs: [], selectedJobId: null, previewType: 'coverLetter', sampleDocuments: [],
+      jobs: [], selectedJobId: null, previewType: 'coverLetter', sampleDocuments: [], savedAnswers: [],
       baseDocument: empty.baseDocument, resumeDocument: empty.resumeDocument
     },
     increment: [BASE_SOURCE_KEY, RESUME_SOURCE_KEY, ...state.jobs.flatMap(job => [
@@ -2099,7 +2173,6 @@ async function addSampleFiles(refs, files) {
     return;
   }
 
-  let hasLongSample = false;
   const samples = [];
   const blobs = [];
   for (const file of docxFiles) {
@@ -2107,22 +2180,21 @@ async function addSampleFiles(refs, files) {
     const sampleId = createJobId();
     const storageKey = buildSampleSourceKey(sampleId);
     blobs.push([storageKey, file]);
-    hasLongSample = hasLongSample || getContextText(paragraphs).length > MAX_CONTEXT_CHARS;
     samples.push({
       id: sampleId,
       fileName: file.name,
       storageKey,
-      paragraphs
+      text: sampleText(paragraphs)
     });
   }
   const sampleDocuments = [...state.sampleDocuments, ...samples];
-  await persistSessionState({ changes: { sampleDocuments }, blobs });
+  await persistSessionState({
+    changes: { sampleDocuments }, blobs,
+    json: samples.map(sample => [sampleTextKey(sample.storageKey), sample.text])
+  });
 
   const skippedNote = skippedCount > 0 ? ` (${skippedCount} non-.docx file(s) skipped)` : '';
-  setStatusBanner(refs, `Loaded ${docxFiles.length} sample letter(s) for style context.${skippedNote}`, 'success');
-  if (hasLongSample) {
-    showTruncationWarning(refs, MAX_CONTEXT_CHARS);
-  }
+  setStatusBanner(refs, `Loaded ${docxFiles.length} sample letter(s) for examples and writing style.${skippedNote}`, 'success');
   renderUi(refs);
   setMascotMood('happy', "Nice — I'll study your voice.");
 }
@@ -2133,7 +2205,7 @@ async function clearSampleLetters(refs) {
     return;
   }
 
-  const remove = state.sampleDocuments.map(sample => sample.storageKey || buildSampleSourceKey(sample.id));
+  const remove = state.sampleDocuments.flatMap(sample => [sample.storageKey, sampleTextKey(sample.storageKey)]);
   await persistSessionState({ changes: { sampleDocuments: [] }, remove });
   setStatusBanner(refs, 'Cleared all sample letters.', 'success');
   renderUi(refs);
@@ -2520,8 +2592,8 @@ function getApiKeyError(refs) {
   return null;
 }
 
-function getSampleLettersText() {
-  return state.sampleDocuments.map(doc => getContextText(doc.paragraphs)).filter(Boolean).join('\n\n---\n\n');
+function sampleText(paragraphs) {
+  return paragraphs.map(p => p.text.trim()).filter(Boolean).join('\n\n');
 }
 
 function getRunPreconditionError(refs) {
@@ -2547,12 +2619,13 @@ async function runJob(job, refs, inputs, progressContext) {
   const previousStatus = job.status;
   job = structuredClone(job);
   liveJob.runtime.previousStatus = previousStatus;
-  const { apiKey, baseBlob, resumeBlob, sampleLettersText, promptSettings, editMode, includeComments } = inputs;
+  const { apiKey, baseBlob, resumeBlob, promptSettings, editMode, includeComments } = inputs;
   const promptJob = inputs.jobMetadata.get(job.id);
   let coverLetterZip = null;
   let resumeZip = null;
 
   try {
+    const sampleLettersText = retrieveJobSamples(inputs.searchSamples, promptJob);
     job.status = 'preparing';
     liveJob.status = job.status;
     job.failedOperations = [];
@@ -2803,7 +2876,7 @@ async function runGeneration(refs, { batch = false, job = getSelectedJob() } = {
     editMode: state.editMode,
     includeComments: state.includeComments,
     jobMetadata: new Map(jobs.map(({ id, company, role, description }) => [id, { company, role, description }])),
-    sampleLettersText: getSampleLettersText()
+    searchSamples: sampleSearch(state.sampleDocuments, state.savedAnswers)
   };
   state.isRunning = true;
   try {
@@ -2813,9 +2886,12 @@ async function runGeneration(refs, { batch = false, job = getSelectedJob() } = {
     inputs.outputChecks = new Map(await Promise.all(jobs.map(async item => [
       item.id, await documentChecks(state.store, [item.storage.resultKey, item.storage.resumeResultKey])
     ])));
-    [inputs.baseBlob, inputs.resumeBlob] = await Promise.all([
-      effectiveDocumentBlob(BASE_SOURCE_KEY), effectiveDocumentBlob(RESUME_SOURCE_KEY)
-    ]);
+    const { documents, json } = await readDocuments(state.store, [BASE_SOURCE_KEY, RESUME_SOURCE_KEY], [SESSION_STATE_KEY]);
+    if ((json[SESSION_STATE_KEY]?.revision ?? null) !== sessionRevision) {
+      throw new Error('Saved sources or jobs changed in another tab. Reload before generating.');
+    }
+    inputs.baseBlob = documents[BASE_SOURCE_KEY].blob;
+    inputs.resumeBlob = documents[RESUME_SOURCE_KEY].blob;
     if (!inputs.baseBlob) {
       setStatusBanner(refs, 'Base cover letter is missing from local storage.', 'error');
       return;

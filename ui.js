@@ -67,6 +67,7 @@ export function getUiRefs() {
     sampleFilesInput: getById('sampleFilesInput'),
     samplesFileMeta: getById('samplesFileMeta'),
     clearSamplesBtn: getById('clearSamplesBtn'),
+    savedAnswersPanel: getById('savedAnswersPanel'),
     jobInputPanel: getById('jobInputPanel'),
     jobCompanyInput: getById('jobCompanyInput'),
     jobRoleInput: getById('jobRoleInput'),

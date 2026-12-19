@@ -69,7 +69,7 @@
     href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Fraunces:ital,opsz,wght@0,9..144,400..700;1,9..144,400..700&display=swap"
     rel="stylesheet" />
   <link href="https://cdn.jsdelivr.net/npm/docx-preview@0.3.6/dist/docx-preview.css" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=question-evidence" />
+  <link rel="stylesheet" href="./styles.css?v=saved-answers" />
 </head>
 
 <body>
@@ -148,10 +148,15 @@
           <div id="samplesDropZone" class="drop-zone compact">
             <input id="sampleFilesInput" type="file" accept=".docx" multiple hidden />
             <p class="drop-title">Optional Sample Letters</p>
-            <p class="drop-sub">Drop one or more sample cover letters</p>
+            <p class="drop-sub">Add past letters with different projects, skills and stories.</p>
           </div>
           <p id="samplesFileMeta" class="meta-line">No sample letters uploaded.</p>
           <button id="clearSamplesBtn" type="button" class="secondary-btn mini-btn">Clear Sample Letters</button>
+          <details id="savedAnswersPanel" hidden>
+            <summary>Saved answers</summary>
+            <p>Saved in this browser for reuse across applications. Clearing letters leaves these answers here.</p>
+            <ul></ul>
+          </details>
         </section>
 
         <section class="panel-card" id="jobInputPanel">
@@ -247,6 +252,7 @@
               <p class="question-hint muted"><mark>[Your detail]</mark> Replace highlighted prompts with your own experience before submitting.</p>
               <p class="muted" role="status"></p>
               <div class="question-results"></div>
+              <p class="reuse-note muted">Save a finished answer to reuse it in future applications. Gemini may receive relevant excerpts when you generate.</p>
             </form>
           </template>
         </section>
@@ -460,7 +466,7 @@
 
   <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
   <script src="./mascot.js?v=2026-07-12-1"></script>
-  <script type="module" src="./main.js?v=question-evidence"></script>
+  <script type="module" src="./main.js?v=saved-answers"></script>
 </body>
 
 </html>
