@@ -1,0 +1,158 @@
+"""Run with python tests/application-questions.py. Requires Playwright and Chrome."""
+
+import json
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from playwright.sync_api import expect, sync_playwright
+
+
+ROOT = Path(__file__).resolve().parents[1]
+QUESTIONS = "Office experience?\nLeadership?"
+EDIT = "I led the onboarding workshop."
+
+
+def upload(page, variant):
+    path = ROOT / f"tests/fixtures/wordcraft-export-{variant}.docx"
+    page.set_input_files("#resumeFileInput", path)
+    expect(page.locator("#resumeFileMeta")).to_contain_text(path.name)
+
+
+def answer(route, first="First answer"):
+    payload = {"answers": [first, "[How did you lead the team?]"]}
+    route.fulfill(json={"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]})
+
+
+def run(browser):
+    context = browser.new_context(viewport={"width": 1440, "height": 900})
+    calls, errors = [], []
+
+    def intercept(route):
+        url = urlsplit(route.request.url)
+        if url.hostname == "localhost":
+            path = (ROOT / (url.path.lstrip("/") or "index.html")).resolve()
+            if path.is_relative_to(ROOT) and path.is_file():
+                mime = "text/javascript" if path.suffix in (".js", ".mjs") else None
+                return route.fulfill(path=path, content_type=mime)
+        if url.hostname == "generativelanguage.googleapis.com":
+            calls.append(route)
+            return
+        route.abort()
+
+    context.route("**/*", intercept)
+    context.add_init_script("""for (const [key, value] of Object.entries({
+      welcomeSeen:'1', onboardingDismissed:'1', geminiApiKey:'abcdef',
+      apiKeyValidation:JSON.stringify({fingerprint:'abcdef:6:cdef'})
+    })) localStorage.setItem('coverLetterAi.' + key, value);
+    window.docx = {async renderAsync() {}};
+    """)
+    page = context.new_page()
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.set_default_timeout(6000)
+    page.goto("http://localhost/")
+    page.click("#previewQuestionsBtn")
+    question = page.locator(".questions-form textarea").first
+    field = page.locator(".question-results textarea").first
+    submit = page.locator(".questions-form button").first
+    status = page.locator(".questions-form [role=status]").first
+
+    def start():
+        with page.expect_request("**/*:generateContent"):
+            submit.click()
+        expect(submit).to_be_disabled()
+
+    question.fill(QUESTIONS)
+    page.reload()
+    expect(question).to_have_value(QUESTIONS)
+    upload(page, "a")
+    expect(page.locator("#onboardingHint")).to_contain_text("3/4")
+    start()
+    upload(page, "b")
+    answer(calls.pop())
+    expect(status).to_contain_text("changed")
+    expect(field).to_have_count(0)
+
+    start()
+    answer(calls.pop())
+    expect(page.locator("#onboardingHint")).to_contain_text("4/4")
+    field.fill(EDIT)
+    page.reload()
+    expect(field).to_have_value(EDIT)
+    dialogs = []
+    def dismiss(dialog):
+        dialogs.append(dialog.message)
+        dialog.dismiss()
+
+    page.on("dialog", dismiss)
+    submit.click()
+    assert len(dialogs) == 1 and not calls
+    expect(field).to_have_value(EDIT)
+
+    page.fill("#jobDescriptionInput", "Manage onboarding")
+    page.click("#addJobBtn")
+    expect(page.locator(".job-item-main")).to_have_count(1)
+    page.reload()
+    expect(field).to_have_value(EDIT)
+    page.click(".job-item-remove")
+    page.click("#clearApplicationsBtn")
+    assert len(dialogs) == 3
+    expect(field).to_have_value(EDIT)
+    page.remove_listener("dialog", dismiss)
+    page.on("dialog", lambda dialog: dialog.accept())
+
+    other = context.new_page()
+    other.goto("http://localhost/")
+    expect(other.locator("#resumeFileMeta")).to_contain_text("export-b")
+    upload(other, "a")
+    submit.click()
+    expect(status).to_contain_text("another tab")
+    assert not calls
+    page.reload()
+    expect(field).to_have_value(EDIT)
+    start()
+    calls.pop().fulfill(status=400, json={"error": {"message": "mock error"}})
+    expect(status).to_contain_text("400")
+    expect(field).to_have_value(EDIT)
+    start()
+    answer(calls.pop(), "Replacement")
+    expect(field).to_have_value("Replacement")
+    other.reload()
+    other.click("#previewQuestionsBtn")
+    other_field = other.locator(".question-results textarea").first
+    expect(other_field).to_have_value("Replacement")
+    other_field.fill("Newer saved draft")
+    expect(other.locator(".questions-form small")).to_have_text("Draft saved in this browser.")
+    field.fill("My conflicting edit")
+    expect(page.locator(".questions-form small")).to_contain_text("Another tab")
+    page.reload()
+    expect(field).to_have_value("Newer saved draft")
+    restore = page.get_by_role("button", name="Restore my edits")
+    expect(restore).to_be_visible()
+    page.reload()
+    restore.click()
+    expect(field).to_have_value("My conflicting edit")
+    page.reload()
+    expect(field).to_have_value("My conflicting edit")
+    expect(restore).to_have_count(0)
+    other_field.fill("Unsent changes before job removal")
+    expect(other.locator(".questions-form small")).to_contain_text("Another tab")
+    page.click(".job-item-remove")
+    expect(page.locator(".job-item-main")).to_have_count(0)
+    other.reload()
+    other.click("#previewQuestionsBtn")
+    recovery = other.locator("#questionsPanel > section textarea")
+    assert "Unsent changes before job removal" in recovery.input_value()
+    expect(other.locator(".job-item-main")).to_have_count(0)
+    page.reload()
+    expect(question).to_have_value("")
+    expect(field).to_have_count(0)
+    assert not errors, errors
+    context.close()
+
+
+if __name__ == "__main__":
+    with sync_playwright() as playwright:
+        chrome = playwright.chromium.launch(channel="chrome", headless=True)
+        run(chrome)
+        chrome.close()
+    print("PASS Application Questions")

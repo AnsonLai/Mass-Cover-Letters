@@ -38,6 +38,7 @@ import {
 } from './document-store.js?v=2026-12-11-atomic';
 import { readDraftBlob, readDocuments, documentChecks, draftKeyFor } from './wordcraft-drafts.js?v=2026-12-11-atomic';
 import { createTailoringSourceCache } from './tailoring-source-cache.js';
+import { questionKey, questionCheck, saveQuestionDraft, questionContext, readQuestionSources } from './question-drafts.js';
 import {
   isTourActive,
   startGuidedTour
@@ -849,6 +850,7 @@ function populateModelSelect(refs) {
 }
 
 function refreshControls(refs) {
+  refs.questionsPanel.inert = pendingDocumentMutations > 0;
   const editingToggle = document.getElementById('documentEditingToggle');
   if (editingToggle) editingToggle.disabled = state.isRunning || changingDocumentEditing;
   const hasApiKey = Boolean(refs.apiKeyInput.value.trim());
@@ -977,11 +979,13 @@ function startTour(refs) {
 function getOnboardingProgress(refs) {
   const hasApiKey = Boolean(refs.apiKeyInput.value.trim());
   const isApiValidated = hasApiKey && hasValidatedApiKey(refs.apiKeyInput.value);
+  const questions = state.previewType === 'questions';
+  const draft = questionDrafts.get(getSelectedJob()?.id ?? null);
   const steps = {
     api: isApiValidated,
-    docs: hasBaseDocument(),
-    job: state.jobs.length > 0,
-    generate: hasCompletedJobs()
+    docs: hasBaseDocument() || (questions && (hasResumeDocument() || state.sampleDocuments.length > 0)),
+    job: questions ? hasQuestions(draft) : state.jobs.length > 0,
+    generate: questions ? Boolean(draft?.data.items?.length) : hasCompletedJobs()
   };
   const completeCount = ONBOARDING_STEPS.filter(step => steps[step]).length;
   const nextStep = ONBOARDING_STEPS.find(step => !steps[step]) || null;
@@ -1009,6 +1013,13 @@ function setOnboardingStep(refs, stepKey, isComplete) {
 
 function refreshOnboarding(refs) {
   const progress = getOnboardingProgress(refs);
+  const questions = state.previewType === 'questions';
+  refs.onboardingStepDocs.querySelector('.onboarding-step-label').textContent = questions
+    ? '2. Upload a resume or letter' : '2. Upload your base cover letter';
+  refs.onboardingStepJob.querySelector('.onboarding-step-label').textContent = questions
+    ? '3. Paste an application question' : '3. Add one job description';
+  refs.onboardingStepGenerate.querySelector('.onboarding-step-label').textContent = questions
+    ? '4. Generate answers' : '4. Generate your first tailored output';
 
   setOnboardingStep(refs, 'api', progress.steps.api);
   setOnboardingStep(refs, 'docs', progress.steps.docs);
@@ -1017,9 +1028,9 @@ function refreshOnboarding(refs) {
 
   const hints = {
     api: 'Open Settings, add your Gemini key, then click Save Key.',
-    docs: 'Upload your base cover letter (.docx) in Source Documents.',
-    job: 'Paste a job description and click Add Job.',
-    generate: 'Click Generate to produce your first tailored output.'
+    docs: questions ? 'Upload a resume or letter (.docx).' : 'Upload your base cover letter (.docx) in Source Documents.',
+    job: questions ? 'Paste one application question per line.' : 'Paste a job description and click Add Job.',
+    generate: questions ? 'Click Generate Answers to draft your responses.' : 'Click Generate to produce your first tailored output.'
   };
   const nextHint = progress.nextStep ? hints[progress.nextStep] : 'All quick-start steps are complete.';
   refs.onboardingHint.textContent = `${progress.completeCount}/${progress.totalCount} complete. ${nextHint}`;
@@ -1098,7 +1109,6 @@ function pulseGuideTarget(element, options = {}) {
 }
 
 function handleOnboardingPrimaryAction(refs) {
-  refs.questionSetupBtn.setAttribute('aria-expanded', 'true');
   const progress = getOnboardingProgress(refs);
   if (progress.allComplete) {
     closeOnboardingModal(refs, { dismiss: true });
@@ -1114,9 +1124,19 @@ function handleOnboardingPrimaryAction(refs) {
   }
 
   if (progress.nextStep === 'docs') {
+    refs.questionSetupBtn.setAttribute('aria-expanded', 'true');
     jumpToElement(refs.sourcePanel);
     pulseGuideTarget(refs.sourcePanel, { variant: 'section', durationMs: 1700 });
-    setStatusBanner(refs, 'Upload your base cover letter to continue.', 'info');
+    setStatusBanner(refs, state.previewType === 'questions' ? 'Upload a resume or letter to continue.' : 'Upload your base cover letter to continue.', 'info');
+    return;
+  }
+
+  if (state.previewType === 'questions') {
+    refs.questionSetupBtn.setAttribute('aria-expanded', 'false');
+    const target = refs.questionsPanel.querySelector(progress.nextStep === 'job' ? 'form textarea' : 'button[type=submit]');
+    target.focus();
+    jumpToElement(target);
+    pulseGuideTarget(target);
     return;
   }
 
@@ -1181,33 +1201,254 @@ async function validateApiKeyInput(refs) {
   }
 }
 
-// Keep edits and pending requests scoped to the job, including a standalone form.
-const questionForms = new Map();
+const questionDrafts = new Map();
+const detachedEdits = new Map();
+const questionSources = [BASE_SOURCE_KEY, RESUME_SOURCE_KEY];
+
+function questionSelectionKey() {
+  return `coverLetterAi.questionSelection:${document.documentElement.dataset.documentStore || 'default'}`;
+}
+
+function hasQuestions(draft) {
+  return Boolean(draft?.recovery || draft?.data.input?.trim() || draft?.data.items?.length);
+}
+
+function pendingQuestionKey(id) {
+  return `${questionSelectionKey()}:${questionKey(id)}`;
+}
+
+function pendingQuestionKeys() {
+  try {
+    return Object.keys(sessionStorage).filter(key => key.startsWith(`${questionSelectionKey()}:questions:`));
+  } catch { return []; }
+}
+
+function updateQuestionDraft(draft, changes) {
+  const key = pendingQuestionKey(draft.id);
+  // An immediate reload can abort IndexedDB before its version check completes.
+  // Keep a tab-local copy until the transaction commits.
+  draft.pendingVersions ??= new Set();
+  const previous = draft.data.version ?? null;
+  draft.pendingVersions.add(previous);
+  const { data, saved } = saveQuestionDraft(state.store, draft.id, draft.data, changes);
+  draft.data = data;
+  try {
+    sessionStorage.setItem(key, JSON.stringify({ data, revision: sessionRevision, previous: [...draft.pendingVersions] }));
+  } catch { /* IndexedDB remains the primary store. */ }
+  draft.notice.textContent = 'Saving…';
+  saved.then(() => {
+    draft.pendingVersions.delete(previous);
+    if (draft.data === data) {
+      try { sessionStorage.removeItem(key); } catch { /* Storage may be restricted. */ }
+      showQuestionSaveStatus(draft);
+    }
+  }).catch(error => {
+    draft.pendingVersions.delete(previous);
+    draft.notice.textContent = error.name === 'ConflictError'
+      ? 'Another tab changed this draft. Copy your edits before reloading.'
+      : 'Could not save this draft. Copy your edits before leaving.';
+  });
+}
+
+async function restoreQuestionDrafts() {
+  const ids = [null, ...state.jobs.map(job => job.id)];
+  const { json } = await state.store.readRecords({ json: [SESSION_STATE_KEY, ...ids.map(questionKey)] });
+  if ((json[SESSION_STATE_KEY]?.revision ?? null) !== sessionRevision) {
+    throw new Error('Saved applications changed while loading. Reload this page.');
+  }
+  const currentKeys = new Set(ids.map(pendingQuestionKey));
+  for (const key of pendingQuestionKeys()) {
+    if (!currentKeys.has(key)) {
+      try { detachedEdits.set(key, JSON.parse(sessionStorage.getItem(key)).data); } catch { /* Invalid recovery copy. */ }
+    }
+  }
+  for (const id of ids) {
+    let data = json[questionKey(id)];
+    const key = pendingQuestionKey(id);
+    let pending;
+    try { pending = JSON.parse(sessionStorage.getItem(key)); } catch { /* No recovery copy. */ }
+    if (pending?.data && !data && pending.revision !== sessionRevision) {
+      const archive = `${key}:recovery:${pending.data.version}`;
+      try {
+        sessionStorage.setItem(archive, JSON.stringify(pending));
+        sessionStorage.removeItem(key);
+        detachedEdits.set(archive, pending.data);
+      } catch { detachedEdits.set(key, pending.data); }
+      continue;
+    }
+    if (pending?.revision === sessionRevision && pending?.previous?.includes(data?.version ?? null)) {
+      await state.store.atomicUpdate({
+        checks: [questionCheck(id, data), { key: SESSION_STATE_KEY, field: 'revision', expected: sessionRevision }],
+        json: [[questionKey(id), pending.data]]
+      });
+      data = pending.data;
+    }
+    // A conflicting version belongs to a different edit. Keep both until the
+    // user chooses, and never restore a deleted record from an older session.
+    const recovery = data && pending?.data?.version && pending.data.version !== data.version
+      ? pending.data : null;
+    if (pending && !recovery) {
+      try { sessionStorage.removeItem(key); } catch { /* Storage may be restricted. */ }
+    }
+    if (data) questionDrafts.set(id, { id, data, recovery });
+  }
+  try {
+    const selection = sessionStorage.getItem(questionSelectionKey());
+    const id = JSON.parse(selection);
+    if (selection && (id === null ? !state.jobs.length : ids.includes(id))) {
+      state.selectedJobId = id;
+      state.previewType = 'questions';
+    }
+  } catch { /* Use the saved document selection. */ }
+}
+
+function showQuestionSaveStatus(draft) {
+  draft.notice.textContent = !state.store.isPersistent
+    ? 'Browser storage unavailable. Copy your work before leaving.'
+    : hasQuestions(draft) ? 'Draft saved in this browser.' : '';
+}
+
+function renderAnswerFields(draft) {
+  const { form, data } = draft;
+  const items = data.items || [];
+  form.querySelector('.question-results').replaceChildren(...items.map(({ question, answer }, index) => {
+    const section = document.createElement('section');
+    const label = document.createElement('label');
+    label.textContent = `${index + 1}. ${question}`;
+    const field = document.createElement('textarea');
+    field.rows = 3;
+    field.value = answer;
+    label.append(field);
+    const copy = document.createElement('button');
+    copy.type = 'button';
+    copy.className = 'secondary-btn mini-btn';
+    copy.textContent = 'Copy Answer';
+    const feedback = document.createElement('span');
+    feedback.setAttribute('role', 'status');
+    field.addEventListener('input', () => {
+      feedback.textContent = '';
+      const updated = draft.data.items.slice();
+      updated[index] = { question, answer: field.value };
+      updateQuestionDraft(draft, { items: updated, edited: true });
+    });
+    copy.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(field.value);
+        feedback.textContent = 'Copied';
+      } catch {
+        field.select();
+        feedback.textContent = 'Text selected. Use Copy on your device.';
+      }
+    });
+    section.append(label, copy, feedback);
+    return section;
+  }));
+  form.querySelector('[type=submit]').textContent = items.length ? 'Replace Answers' : 'Generate Answers';
+  form.querySelector('[role=status]').textContent = items.length
+    ? `${items.length} ${items.length === 1 ? 'answer' : 'answers'} ready to edit.` : '';
+  showQuestionSaveStatus(draft);
+}
+
+function recoveryPreview(recovery, message) {
+  const panel = document.createElement('section');
+  const label = document.createElement('label');
+  label.textContent = message;
+  const preview = document.createElement('textarea');
+  preview.readOnly = true;
+  preview.rows = 6;
+  preview.value = [recovery.input, ...(recovery.items || []).map(item => `${item.question}\n${item.answer}`)].join('\n\n');
+  label.append(preview);
+  panel.append(label);
+  return panel;
+}
+
+function showDraftConflict(refs, draft) {
+  const { form, recovery } = draft;
+  const input = form.querySelector('textarea');
+  const submit = form.querySelector('[type=submit]');
+  input.readOnly = submit.disabled = true;
+  for (const field of form.querySelectorAll('.question-results textarea')) field.readOnly = true;
+  const panel = recoveryPreview(recovery, 'Unsaved edits from this tab. Compare them with the saved draft below before choosing which to keep.');
+  for (const useLocal of [true, false]) {
+    const choice = document.createElement('button');
+    choice.type = 'button';
+    choice.className = 'secondary-btn';
+    choice.textContent = useLocal ? 'Restore my edits' : 'Keep saved draft';
+    choice.addEventListener('click', () => {
+      if (!confirm(useLocal ? 'Replace the saved draft with your edits from this tab?' : 'Discard the unsaved edits from this tab?')) return;
+      draft.recovery = null;
+      panel.remove();
+      input.readOnly = submit.disabled = false;
+      if (useLocal) {
+        input.value = recovery.input || '';
+        updateQuestionDraft(draft, recovery);
+      } else {
+        try { sessionStorage.removeItem(pendingQuestionKey(draft.id)); } catch { /* Storage may be restricted. */ }
+      }
+      renderAnswerFields(draft);
+      refreshOnboarding(refs);
+    });
+    panel.append(choice);
+  }
+  form.prepend(panel);
+}
 
 function renderQuestionForm(refs, job) {
-  const key = job?.id ?? null;
-  if (!questionForms.has(key)) {
+  const id = job?.id ?? null;
+  if (!questionDrafts.has(id)) questionDrafts.set(id, { id, data: {} });
+  const draft = questionDrafts.get(id);
+  if (!draft.form) {
     const form = refs.questionsTemplate.content.querySelector('form').cloneNode(true);
+    draft.form = form;
+    draft.notice = document.createElement('small');
+    draft.notice.className = 'muted';
+    draft.notice.setAttribute('aria-live', 'polite');
+    form.querySelector('[role=status]').after(draft.notice);
+    const input = form.querySelector('textarea');
+    input.value = draft.data.input || '';
+    input.addEventListener('input', () => {
+      const hadQuestions = hasQuestions(draft);
+      updateQuestionDraft(draft, { input: input.value });
+      if (hasQuestions(draft) !== hadQuestions) refreshOnboarding(refs);
+    });
     form.addEventListener('submit', event => {
       event.preventDefault();
-      draftAnswers(refs, form, getSelectedJob());
+      draftAnswers(refs, draft);
     });
-    questionForms.set(key, form);
+    renderAnswerFields(draft);
+    if (draft.recovery) showDraftConflict(refs, draft);
   }
-  const form = questionForms.get(key);
-  if (refs.questionsPanel.firstElementChild !== form) {
-    refs.questionsPanel.replaceChildren(form);
-    refs.questionsPanel.scrollTop = 0;
+  if (refs.questionsPanel.lastElementChild !== draft.form) {
+    refs.questionsPanel.replaceChildren(draft.form);
+    for (const [key, data] of detachedEdits) {
+      const panel = recoveryPreview(data, 'The original draft is no longer available. Copy any unsaved edits below before closing this tab.');
+      const discard = document.createElement('button');
+      discard.type = 'button';
+      discard.textContent = 'Discard recovery copy';
+      discard.addEventListener('click', () => {
+        if (!confirm('Discard these unsaved edits?')) return;
+        detachedEdits.delete(key);
+        sessionStorage.removeItem(key);
+        panel.remove();
+      });
+      panel.append(discard);
+      refs.questionsPanel.prepend(panel);
+    }
   }
 }
 
-async function draftAnswers(refs, form, job) {
+async function draftAnswers(refs, draft) {
+  const { form, id } = draft;
   const input = form.querySelector('textarea');
-  const button = form.querySelector('button');
+  const button = form.querySelector('[type=submit]');
   const status = form.querySelector('[role=status]');
   const results = form.querySelector('.question-results');
   const questions = input.value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-  if (button.disabled) return;
+  if (draft.recovery || button.disabled || !sessionReady) return;
+  if (pendingDocumentMutations || draft.moving) {
+    status.textContent = 'Wait for the current document or job change to finish.';
+    return;
+  }
   if (!questions.length) {
     status.textContent = 'Enter a question first.';
     return;
@@ -1218,53 +1459,47 @@ async function draftAnswers(refs, form, job) {
     openSettingsModal(refs);
     return;
   }
+  if (draft.data.edited && !confirm('Replace your edited answers? Your edits will be lost if generation succeeds.')) return;
   const apiKey = refs.apiKeyInput.value.trim();
   const promptSettings = { ...state.promptSettings };
-  const sampleLettersText = getSampleLettersText();
+  const job = getSelectedJob();
+  const readSources = () => readQuestionSources(state, id, questionSources, SESSION_STATE_KEY, () => sessionRevision);
+  const ensureCurrent = snapshot => {
+    if (pendingDocumentMutations || draft.moving || questionDrafts.get(id) !== draft ||
+        questionContext(state, id, snapshot.documents) !== snapshot.context) {
+      throw new Error('Documents or job details changed. Generate answers again with the latest information.');
+    }
+  };
   button.disabled = input.readOnly = true;
   results.inert = true;
   status.textContent = 'Drafting answers…';
   try {
-    const [baseLetterText, resumeText] = await Promise.all(
-      [BASE_SOURCE_KEY, RESUME_SOURCE_KEY].map(async source => {
-        const blob = await effectiveDocumentBlob(source);
-        return blob ? getContextText((await tailoringSources.prepare(source, blob)).paragraphs) : '';
-      })
-    );
+    const snapshot = await readSources();
+    const sampleLettersText = getSampleLettersText();
+    const [baseLetterText, resumeText] = await Promise.all(questionSources.map(async source => {
+      const blob = snapshot.documents[source].blob;
+      return blob ? getContextText((await tailoringSources.prepare(source, blob)).paragraphs) : '';
+    }));
+    ensureCurrent(snapshot);
+    await state.store.atomicUpdate({ checks: [...snapshot.checks, questionCheck(id, draft.data)] });
+    ensureCurrent(snapshot);
     const answers = await generateApplicationAnswers({
       questions, job, apiKey, promptSettings, baseLetterText, resumeText, sampleLettersText
     });
-    results.replaceChildren(...answers.map((answer, index) => {
-      const section = document.createElement('section');
-      const label = document.createElement('label');
-      label.textContent = `${index + 1}. ${questions[index]}`;
-      const field = document.createElement('textarea');
-      field.rows = 3;
-      field.value = answer;
-      label.append(field);
-      const copy = document.createElement('button');
-      copy.type = 'button';
-      copy.className = 'secondary-btn mini-btn';
-      copy.textContent = 'Copy Answer';
-      const feedback = document.createElement('span');
-      feedback.setAttribute('role', 'status');
-      field.addEventListener('input', () => { feedback.textContent = ''; });
-      copy.addEventListener('click', async () => {
-        try {
-          await navigator.clipboard.writeText(field.value);
-          feedback.textContent = 'Copied';
-        } catch {
-          field.select();
-          feedback.textContent = 'Text selected. Use Copy on your device.';
-        }
-      });
-      section.append(label, copy, feedback);
-      return section;
-    }));
-    button.textContent = 'Replace Answers';
-    status.textContent = `${answers.length} ${answers.length === 1 ? 'answer' : 'answers'} ready to edit. Copy before refreshing or closing this page.`;
+    const latest = await readSources();
+    ensureCurrent(snapshot);
+    if (latest.context !== snapshot.context) throw new Error('Documents changed. Generate answers again with the latest information.');
+    const items = answers.map((answer, index) => ({ question: questions[index], answer }));
+    const { data, saved } = saveQuestionDraft(state.store, id, draft.data,
+      { input: input.value, items, edited: false }, latest.checks);
+    await saved;
+    draft.data = data;
+    renderAnswerFields(draft);
+    refreshOnboarding(refs);
   } catch (error) {
-    status.textContent = error.message || 'Unable to draft answers. Try again.';
+    status.textContent = error.name === 'ConflictError'
+      ? 'Your documents or draft changed. Copy any unsaved edits and reload before trying again.'
+      : error.message || 'Unable to draft answers. Try again.';
   } finally {
     results.inert = button.disabled = input.readOnly = false;
   }
@@ -1279,13 +1514,22 @@ function renderUi(refs) {
 
   renderJobList(refs, state.jobs, state.selectedJobId);
   const questions = state.previewType === 'questions';
+  if (sessionReady) {
+    try {
+      if (questions) sessionStorage.setItem(questionSelectionKey(), JSON.stringify(selectedJob?.id ?? null));
+      else sessionStorage.removeItem(questionSelectionKey());
+    } catch { /* Selection is optional. Drafts are saved separately. */ }
+  }
   const sourceCount = Number(hasBaseDocument()) + Number(hasResumeDocument()) + state.sampleDocuments.length;
   renderSelectedJob(refs, selectedJob, { editing: state.editingJobMetaId === selectedJob?.id, questions, sourceCount });
   refs.questionSetupBtn.textContent = sourceCount ? `Documents (${sourceCount}) and jobs` : 'Upload documents or add a job';
   setPreviewModeChip(refs, selectedJob);
   setPreviewTypeButtons(refs, state.previewType);
-  for (const id of questionForms.keys()) {
-    if (id !== null && !state.jobs.some(job => job.id === id)) questionForms.delete(id);
+  for (const id of questionDrafts.keys()) {
+    if (id !== null && !state.jobs.some(job => job.id === id)) {
+      questionDrafts.delete(id);
+      try { sessionStorage.removeItem(pendingQuestionKey(id)); } catch { /* Storage may be restricted. */ }
+    }
   }
   if (state.previewType === 'questions') renderQuestionForm(refs, selectedJob);
 
@@ -1712,6 +1956,10 @@ async function clearAllData() {
     }
   }
   state.store?.close?.();
+  try {
+    sessionStorage.removeItem(questionSelectionKey());
+    for (const key of pendingQuestionKeys()) sessionStorage.removeItem(key);
+  } catch { /* Storage may be restricted. */ }
   location.reload();
 }
 
@@ -1829,13 +2077,33 @@ async function addSingleJobFromInputs(refs) {
 
   const newJob = createCoverLetterJob({ company, role, description });
   const firstJob = !state.jobs.length;
-  await persistSessionState({
-    changes: { jobs: [...state.jobs, newJob], selectedJobId: state.selectedJobId || newJob.id }
-  });
+  const standalone = firstJob && questionDrafts.get(null);
+  if (standalone?.recovery) {
+    setStatusBanner(refs, 'Choose which draft to keep in Application Questions before adding your first job.', 'warn');
+    return;
+  }
+  if (standalone) {
+    standalone.moving = true;
+    if (standalone.form) standalone.form.inert = true;
+  }
+  try {
+    await persistSessionState({
+      changes: { jobs: [...state.jobs, newJob], selectedJobId: state.selectedJobId || newJob.id },
+      checks: firstJob ? [questionCheck(null, standalone?.data)] : [],
+      remove: firstJob ? [questionKey(null)] : [],
+      json: standalone?.data?.version ? [[questionKey(newJob.id), standalone.data]] : []
+    });
+  } finally {
+    if (standalone) {
+      standalone.moving = false;
+      if (standalone.form) standalone.form.inert = false;
+    }
+  }
   // Keep standalone answers accessible when the user adds their first posting.
-  if (firstJob && questionForms.has(null)) {
-    questionForms.set(newJob.id, questionForms.get(null));
-    questionForms.delete(null);
+  if (standalone) {
+    standalone.id = newJob.id;
+    questionDrafts.set(newJob.id, standalone);
+    questionDrafts.delete(null);
   }
 
   refs.jobCompanyInput.value = '';
@@ -1881,6 +2149,7 @@ async function clearTailoredApplications(refs) {
     return;
   }
 
+  if (!confirmQuestionRemoval(state.jobs)) return;
   const changes = { jobs: [], selectedJobId: null, previewType: 'coverLetter' };
   await persistSessionState({ changes, ...jobRemovalWrites(state.jobs) });
 
@@ -1900,6 +2169,7 @@ async function removeTailoredApplicationById(refs, jobId) {
   const job = state.jobs.find(item => item.id === normalizedId);
   if (!job) return;
   if (!await flushEditorBeforeAction(refs)) return;
+  if (!confirmQuestionRemoval([job])) return;
 
   const jobs = state.jobs.filter(item => item.id !== normalizedId);
   const selectedJobId = state.selectedJobId === normalizedId ? jobs[0]?.id || null : state.selectedJobId;
@@ -1910,10 +2180,16 @@ async function removeTailoredApplicationById(refs, jobId) {
   await renderSelectedPreview(refs);
 }
 
+function confirmQuestionRemoval(jobs) {
+  const count = jobs.filter(job => hasQuestions(questionDrafts.get(job.id))).length;
+  return !count || confirm(`This will permanently delete the questions and answers for ${count} ${count === 1 ? 'job' : 'jobs'}. Continue?`);
+}
+
 function jobRemovalWrites(jobs) {
   const keys = jobs.flatMap(job => [job.storage.resultKey, job.storage.resumeResultKey]);
   return {
-    remove: [...jobs.map(job => job.storage.detailsKey), ...keys.flatMap(key => [
+    checks: jobs.map(job => questionCheck(job.id, questionDrafts.get(job.id)?.data)),
+    remove: [...jobs.flatMap(job => [job.storage.detailsKey, questionKey(job.id)]), ...keys.flatMap(key => [
       key, getAcceptBackupKey(key), draftKeyFor(key)
     ])],
     // Keep a tombstone epoch so an editor in another tab cannot resurrect a draft.
@@ -2678,6 +2954,7 @@ function wireDropZone(refs, dropZoneKey, fileInputKey, onFiles) {
 
 async function init() {
   const refs = getUiRefs();
+  refs.previewQuestionsBtn.disabled = true;
   const tabs = refs.previewQuestionsBtn.parentElement;
   const desktopHeader = tabs.parentElement;
   const compact = window.matchMedia('(max-width: 1280px)');
@@ -3010,7 +3287,9 @@ async function init() {
   let restoredSession;
   try {
     restoredSession = await restoreSessionState();
+    await restoreQuestionDrafts();
     sessionReady = true;
+    refs.previewQuestionsBtn.disabled = false;
   } catch (error) {
     setStatusBanner(refs, `Couldn’t load saved applications: ${error?.message || String(error)}`, 'error');
     refreshControls(refs);
@@ -3026,7 +3305,7 @@ async function init() {
     );
     await renderSelectedPreview(refs);
   } else {
-    setStatusBanner(refs, 'Upload a base cover letter, then add one or more jobs.', 'info');
+    if (state.previewType !== 'questions') setStatusBanner(refs, 'Upload a base cover letter, then add one or more jobs.', 'info');
     await renderSelectedPreview(refs);
     if (!getStoredWelcomeSeen()) {
       openWelcomeModal(refs);

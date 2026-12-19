@@ -7,6 +7,7 @@ Application Station helps you turn one strong base cover letter into many job-sp
 - Tailor a single base `.docx` cover letter for each job posting you add.
 - Optionally tailor your resume for each job too.
 - Use sample cover letters to steer voice/style.
+- Draft answers to application questions using a resume or letter, with an optional job description.
 - Add optional tailoring preferences under Settings → Additional instructions; they save locally and apply to future cover letters and resumes.
 - Work job-by-job while keeping everything organized in one session.
 - Preview results directly in the browser before exporting.
@@ -27,6 +28,12 @@ Application Station helps you turn one strong base cover letter into many job-sp
    - `Direct Edits`: clean final text
    - `Track Changes`: revision-style redlines
 7. Generate, review in preview, then export.
+
+## Application Questions
+
+Upload a resume or letter, then paste one question per line in **Application Questions**. Choose **Generate Answers**, review each response, and replace any [bracketed prompts] with details from your own experience before copying.
+
+Questions and edited answers save in this browser for each job. If you start without a job, your draft moves to the first job you add. Removing that job also deletes its draft after confirmation. If another tab changes the source documents, reload before generating again.
 
 ## Typical Workflow
 
@@ -65,7 +72,10 @@ Before publishing, verify the editing toggle on the hosted subpath and confirm t
 ```bash
 node --test tests/*.test.mjs
 node tests/run-tests.mjs
+python tests/application-questions.py
 ```
+
+The Application Questions browser test requires Python Playwright and Chrome. It uses local DOCX fixtures and mocked Gemini responses.
 
 DOCX fixture tests currently require `jszip` locally or in the sibling `Docx Redline JS` checkout. That checkout is used only to construct fixtures, not to load the engine.
 
