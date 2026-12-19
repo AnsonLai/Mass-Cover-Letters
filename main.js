@@ -16,7 +16,7 @@ import {
   normalizeGeminiModel,
   normalizePromptSettings,
   validateGeminiApiKey
-} from './cover-letter-ai.js?v=application-questions';
+} from './cover-letter-ai.js?v=question-evidence';
 import {
   acceptAllTrackedChangesInZip,
   applyOperationsInBatches,
@@ -1203,7 +1203,6 @@ async function validateApiKeyInput(refs) {
 
 const questionDrafts = new Map();
 const detachedEdits = new Map();
-const questionSources = [BASE_SOURCE_KEY, RESUME_SOURCE_KEY];
 
 function questionSelectionKey() {
   return `coverLetterAi.questionSelection:${document.documentElement.dataset.documentStore || 'default'}`;
@@ -1308,17 +1307,74 @@ function showQuestionSaveStatus(draft) {
     : hasQuestions(draft) ? 'Draft saved in this browser.' : '';
 }
 
+// A non-interactive backdrop highlights prompts without altering the textarea's
+// plain text, native selection, undo history or clipboard contents.
+function createAnswerEditor(field, tools) {
+  const editor = document.createElement('span');
+  editor.className = 'answer-editor';
+  const backdrop = document.createElement('span');
+  backdrop.className = 'answer-highlights';
+  backdrop.setAttribute('aria-hidden', 'true');
+  editor.append(backdrop, field);
+
+  const count = document.createElement('span');
+  count.className = 'answer-count';
+  const jump = document.createElement('button');
+  jump.type = 'button';
+  jump.className = 'answer-jump';
+  tools.append(count, jump);
+  const syncScroll = () => {
+    backdrop.scrollTop = field.scrollTop;
+    backdrop.scrollLeft = field.scrollLeft;
+  };
+  let prompts = [];
+  const update = () => {
+    const text = field.value;
+    const words = text.match(/\S+/g)?.length || 0;
+    count.textContent = `${words} ${words === 1 ? 'word' : 'words'}`;
+    prompts = [...text.matchAll(/\[[^\[\]]+\]/g)];
+    jump.hidden = !prompts.length;
+    jump.textContent = prompts.length === 1 ? 'Fill in detail' : `${prompts.length} details to fill in`;
+    backdrop.replaceChildren();
+    let offset = 0;
+    for (const match of prompts) {
+      const mark = document.createElement('mark');
+      mark.textContent = match[0];
+      backdrop.append(text.slice(offset, match.index), mark);
+      offset = match.index + match[0].length;
+    }
+    backdrop.append(text.slice(offset), '\u200b');
+    syncScroll();
+  };
+  jump.addEventListener('click', () => {
+    const match = prompts.find(item => item.index >= field.selectionEnd) || prompts[0];
+    if (!match) return;
+    field.focus();
+    field.setSelectionRange(match.index, match.index + match[0].length);
+  });
+  field.addEventListener('scroll', syncScroll);
+  field.addEventListener('input', update);
+  update();
+  return editor;
+}
+
 function renderAnswerFields(draft) {
   const { form, data } = draft;
   const items = data.items || [];
   form.querySelector('.question-results').replaceChildren(...items.map(({ question, answer }, index) => {
     const section = document.createElement('section');
     const label = document.createElement('label');
-    label.textContent = `${index + 1}. ${question}`;
+    const number = document.createElement('span');
+    number.className = 'answer-number';
+    number.textContent = String(index + 1).padStart(2, '0');
+    const heading = document.createElement('span');
+    heading.className = 'answer-heading';
+    heading.append(number, question);
+    const tools = document.createElement('footer');
     const field = document.createElement('textarea');
     field.rows = 3;
     field.value = answer;
-    label.append(field);
+    label.append(heading, createAnswerEditor(field, tools));
     const copy = document.createElement('button');
     copy.type = 'button';
     copy.className = 'secondary-btn mini-btn';
@@ -1340,7 +1396,8 @@ function renderAnswerFields(draft) {
         feedback.textContent = 'Text selected. Use Copy on your device.';
       }
     });
-    section.append(label, copy, feedback);
+    tools.append(feedback, copy);
+    section.append(label, tools);
     return section;
   }));
   form.querySelector('[type=submit]').textContent = items.length ? 'Replace Answers' : 'Generate Answers';
@@ -1418,6 +1475,20 @@ function renderQuestionForm(refs, job) {
     renderAnswerFields(draft);
     if (draft.recovery) showDraftConflict(refs, draft);
   }
+  const sources = [];
+  if (hasResumeDocument()) sources.push('Resume');
+  if (hasBaseDocument()) sources.push('Cover letter');
+  const samples = state.sampleDocuments.length;
+  if (samples) sources.push(`${samples} sample letter${samples === 1 ? '' : 's'}`);
+  if (job && ['done', 'partial'].includes(job.status)) sources.push('Tailored documents');
+  if (job) sources.push('Job context');
+  const list = draft.form.querySelector('.question-sources');
+  list.replaceChildren(...sources.map(text => {
+    const item = document.createElement('span');
+    item.textContent = text;
+    return item;
+  }));
+  if (!sources.length) list.textContent = 'Upload a resume or letter to get started.';
   if (refs.questionsPanel.lastElementChild !== draft.form) {
     refs.questionsPanel.replaceChildren(draft.form);
     for (const [key, data] of detachedEdits) {
@@ -1463,6 +1534,8 @@ async function draftAnswers(refs, draft) {
   const apiKey = refs.apiKeyInput.value.trim();
   const promptSettings = { ...state.promptSettings };
   const job = getSelectedJob();
+  const questionSources = [BASE_SOURCE_KEY, RESUME_SOURCE_KEY];
+  if (job) questionSources.push(job.storage.resultKey, job.storage.resumeResultKey);
   const readSources = () => readQuestionSources(state, id, questionSources, SESSION_STATE_KEY, () => sessionRevision);
   const ensureCurrent = snapshot => {
     if (pendingDocumentMutations || draft.moving || questionDrafts.get(id) !== draft ||
@@ -1475,8 +1548,8 @@ async function draftAnswers(refs, draft) {
   status.textContent = 'Drafting answers…';
   try {
     const snapshot = await readSources();
-    const sampleLettersText = getSampleLettersText();
-    const [baseLetterText, resumeText] = await Promise.all(questionSources.map(async source => {
+    const sampleLettersText = state.sampleDocuments.map(doc => getContextText(doc.paragraphs));
+    const [baseLetterText, resumeText, currentCoverLetter, currentResume] = await Promise.all(questionSources.map(async source => {
       const blob = snapshot.documents[source].blob;
       return blob ? getContextText((await tailoringSources.prepare(source, blob)).paragraphs) : '';
     }));
@@ -1484,7 +1557,8 @@ async function draftAnswers(refs, draft) {
     await state.store.atomicUpdate({ checks: [...snapshot.checks, questionCheck(id, draft.data)] });
     ensureCurrent(snapshot);
     const answers = await generateApplicationAnswers({
-      questions, job, apiKey, promptSettings, baseLetterText, resumeText, sampleLettersText
+      questions, job, apiKey, promptSettings, baseLetterText, resumeText, sampleLettersText,
+      currentCoverLetter, currentResume
     });
     const latest = await readSources();
     ensureCurrent(snapshot);

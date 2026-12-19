@@ -75,6 +75,13 @@ def run(browser):
     start()
     answer(calls.pop())
     expect(page.locator("#onboardingHint")).to_contain_text("4/4")
+    prompt = "[How did you lead the team?]"
+    expect(page.locator(".answer-highlights mark")).to_have_text(prompt)
+    page.get_by_role("button", name="Fill in detail").click()
+    assert page.evaluate("document.activeElement.value.substring(document.activeElement.selectionStart, document.activeElement.selectionEnd)") == prompt
+    page.keyboard.insert_text("I assigned shifts.")
+    expect(page.locator(".answer-highlights mark")).to_have_count(0)
+    expect(page.locator(".question-results textarea").last).to_have_value("I assigned shifts.")
     field.fill(EDIT)
     page.reload()
     expect(field).to_have_value(EDIT)
@@ -99,6 +106,29 @@ def run(browser):
     expect(field).to_have_value(EDIT)
     page.remove_listener("dialog", dismiss)
     page.on("dialog", lambda dialog: dialog.accept())
+
+    # Simulate the selected application's tailored files, distinct from the uploaded resume.
+    page.set_input_files("#baseFileInput", ROOT / "tests/fixtures/wordcraft-export-b.docx")
+    expect(page.locator("#baseFileMeta")).to_contain_text("export-b")
+    page.set_input_files("#sampleFilesInput", ROOT / "tests/fixtures/wordcraft-export-a.docx")
+    expect(page.locator(".question-sources")).to_contain_text("1 sample letter")
+    page.evaluate("""async () => {
+      const store = await (await import('/document-store.js')).createDocumentStore();
+      const snapshot = await store.getJson('session:state');
+      const job = snapshot.jobs[0];
+      const blob = await (await fetch('/tests/fixtures/wordcraft-export-a.docx')).blob();
+      await store.putBlob(job.storage.resultKey, blob);
+      await store.putBlob(job.storage.resumeResultKey, blob);
+      store.close();
+    }""")
+    start()
+    request = calls.pop()
+    sources = json.loads(request.request.post_data_json["contents"][0]["parts"][0]["text"])
+    assert all("JOB_A_ORIGINAL" in sources[key] for key in ("currentCoverLetter", "currentResume"))
+    assert all("JOB_B_ORIGINAL" in sources[key] for key in ("coverLetter", "resume"))
+    assert "JOB_A_ORIGINAL" in sources["sampleLetters"][0]
+    request.fulfill(status=400, json={"error": {"message": "mock error"}})
+    expect(status).to_contain_text("400")
 
     other = context.new_page()
     other.goto("http://localhost/")

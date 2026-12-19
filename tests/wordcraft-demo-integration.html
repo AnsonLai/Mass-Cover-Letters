@@ -70,7 +70,7 @@
     href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Fraunces:ital,opsz,wght@0,9..144,400..700;1,9..144,400..700&display=swap"
     rel="stylesheet" />
   <link href="https://cdn.jsdelivr.net/npm/docx-preview@0.3.6/dist/docx-preview.css" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=application-questions" />
+  <link rel="stylesheet" href="./styles.css?v=question-evidence" />
 </head>
 
 <body>
@@ -230,11 +230,17 @@
           <div id="questionsPanel" hidden></div>
           <template id="questionsTemplate">
             <form class="questions-form">
-              <label class="field-label">Paste one question per line
-                <textarea required rows="4" placeholder="Explain your experience with Microsoft Office Suite.&#10;Tell us about a time you led a team through a difficult customer interaction."></textarea>
-              </label>
-              <p class="muted">Gemini uses your uploaded resume and letters. Replace [bracketed prompts] with your own details before submitting.</p>
-              <button type="submit">Generate Answers</button>
+              <div class="question-composer">
+                <label class="question-input">Paste one question per line
+                  <textarea required rows="5" placeholder="Explain your experience with Microsoft Office Suite.&#10;Tell us about a time you led a team through a difficult customer interaction."></textarea>
+                </label>
+                <div class="question-tools">
+                  <strong>Answer sources</strong>
+                  <p class="question-sources"></p>
+                  <button type="submit">Generate Answers</button>
+                </div>
+              </div>
+              <p class="question-hint muted"><mark>[Your detail]</mark> Replace highlighted prompts with your own experience before submitting.</p>
               <p class="muted" role="status"></p>
               <div class="question-results"></div>
             </form>

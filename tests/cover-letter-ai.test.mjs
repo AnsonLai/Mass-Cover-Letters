@@ -12,7 +12,7 @@ import {
   parseTailoringPayload,
   validateGeminiApiKey
 } from '../cover-letter-ai.js';
-import { DEFAULT_GEMINI_MODEL, GEMINI_MODEL_OPTIONS, MAX_PROMPT_GUIDANCE_CHARS } from '../constants.js';
+import { DEFAULT_GEMINI_MODEL, GEMINI_MODEL_OPTIONS, MAX_CONTEXT_CHARS, MAX_PROMPT_GUIDANCE_CHARS } from '../constants.js';
 
 test('application answers use uploaded evidence, job context and style, preserving bracketed prompts', async () => {
   const questions = ['Office experience?', 'Leadership with a difficult customer?'];
@@ -35,6 +35,30 @@ test('application answers use uploaded evidence, job context and style, preservi
     }
   });
   assert.deepEqual(result, answers);
+});
+
+test('application answers include current documents and preserve evidence from later samples', async () => {
+  await generateApplicationAnswers({
+    questions: ['How have you organized a team?'],
+    resumeText: 'Team lead', baseLetterText: 'Assigned shifts',
+    currentResume: 'Coordinated staffing', currentCoverLetter: 'Trained new hires',
+    sampleLettersText: ['x'.repeat(70000), 'Resolved scheduling conflicts', 'Mentored interns'],
+    fetchFn: async (_, options) => {
+      const body = JSON.parse(options.body);
+      const data = JSON.parse(body.contents[0].parts[0].text);
+      assert.equal(data.currentResume, 'Coordinated staffing');
+      assert.equal(data.currentCoverLetter, 'Trained new hires');
+      assert.equal(data.resume, 'Team lead');
+      assert.equal(data.coverLetter, 'Assigned shifts');
+      assert.deepEqual(data.sampleLetters.slice(1), ['Resolved scheduling conflicts', 'Mentored interns']);
+      assert.ok(data.sampleLetters.join('').length <= MAX_CONTEXT_CHARS);
+      const instructions = body.systemInstruction.parts[0].text;
+      assert.match(instructions, /transferable skills/);
+      assert.match(instructions, /at most one/);
+      assert.match(instructions, /Do not invent/);
+      return Response.json({ candidates: [{ content: { parts: [{ text: '{"answers":["I coordinated shifts."]}' }] } }] });
+    }
+  });
 });
 
 test('application answers require evidence and reject incomplete or empty answers', async () => {
