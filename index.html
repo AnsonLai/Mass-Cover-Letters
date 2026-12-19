@@ -69,7 +69,7 @@
     href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Fraunces:ital,opsz,wght@0,9..144,400..700;1,9..144,400..700&display=swap"
     rel="stylesheet" />
   <link href="https://cdn.jsdelivr.net/npm/docx-preview@0.3.6/dist/docx-preview.css" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=saved-answers" />
+  <link rel="stylesheet" href="./styles.css?v=experience-bank" />
 </head>
 
 <body>
@@ -140,17 +140,39 @@
           </div>
           <p id="resumeFileMeta" class="meta-line">No resume uploaded.</p>
 
-          <div id="samplesDropZone" class="drop-zone compact">
-            <input id="sampleFilesInput" type="file" accept=".docx" multiple hidden />
-            <p class="drop-title">Optional Sample Letters</p>
-            <p class="drop-sub">Add past letters with different projects, skills and stories.</p>
+        </section>
+
+        <section class="panel-card" id="experienceBank" aria-labelledby="bankTitle">
+          <div class="panel-title-wrap">
+            <h2 id="bankTitle">Experience Bank</h2>
+            <span class="muted">Optional</span>
           </div>
-          <p id="samplesFileMeta" class="meta-line">No sample letters uploaded.</p>
-          <button id="clearSamplesBtn" type="button" class="secondary-btn mini-btn">Clear Sample Letters</button>
+          <div id="samplesDropZone" class="drop-zone" role="button" tabindex="0" aria-label="Add DOCX, TXT or Markdown files to your Experience Bank">
+            <input id="sampleFilesInput" type="file" accept=".docx,.txt,.md,.markdown" multiple hidden />
+            <p class="drop-title">Add documents</p>
+            <p class="drop-sub">Drop past cover letters, project notes, reviews or writing samples here.</p>
+            <p class="drop-sub">DOCX · TXT · Markdown</p>
+          </div>
+          <p id="samplesFileMeta" class="meta-line">No files uploaded.</p>
+          <details id="bankFiles" hidden>
+            <summary>Review uploaded files</summary>
+            <ul></ul>
+            <button id="clearSamplesBtn" type="button" class="secondary-btn mini-btn">Clear uploaded files</button>
+          </details>
           <details id="savedAnswersPanel" hidden>
             <summary>Saved answers</summary>
-            <p>Saved in this browser for reuse across applications. Clearing letters leaves these answers here.</p>
+            <p>Clearing uploaded files keeps your saved answers.</p>
             <ul></ul>
+          </details>
+          <details class="sample-backup">
+            <summary>Export or import bank</summary>
+            <p>Back up your files and saved answers in one private JSON file. Imports add new items and skip duplicates.</p>
+            <div class="backup-actions">
+              <button id="exportSamplesBtn" type="button" class="secondary-btn mini-btn" disabled>Export backup</button>
+              <button id="importSamplesBtn" type="button" class="secondary-btn mini-btn" disabled>Import backup</button>
+              <input id="importSamplesInput" type="file" accept=".json,application/json" hidden />
+            </div>
+            <p id="sampleBackupStatus" role="status"></p>
           </details>
         </section>
 
@@ -235,11 +257,11 @@
           <template id="questionsTemplate">
             <form class="questions-form">
               <div class="question-composer">
-                <label class="question-input">Paste one question per line
+                <label class="question-input"><span>Paste one question per line</span>
                   <textarea required rows="5" placeholder="Explain your experience with Microsoft Office Suite.&#10;Tell us about a time you led a team through a difficult customer interaction."></textarea>
                 </label>
+                <strong class="question-source-title">Answer sources</strong>
                 <div class="question-tools">
-                  <strong>Answer sources</strong>
                   <p class="question-sources"></p>
                   <button type="submit">Generate Answers</button>
                 </div>
@@ -247,7 +269,7 @@
               <p class="question-hint muted"><mark>[Your detail]</mark> Replace highlighted prompts with your own experience before submitting.</p>
               <p class="muted" role="status"></p>
               <div class="question-results"></div>
-              <p class="reuse-note muted">Save a finished answer to reuse it in future applications. Gemini may receive relevant excerpts when you generate.</p>
+              <p class="reuse-note muted">Save a finished answer to your Experience Bank for future applications. Gemini may receive relevant excerpts when you generate.</p>
             </form>
           </template>
         </section>
@@ -297,12 +319,12 @@
         <h2 class="welcome-title" id="welcomeTitle">Start with one great letter.<br /><em>Apply everywhere.</em></h2>
         <p class="welcome-lede">Upload the cover letter you're proud of. Application Station tailors it to every job you add — as tracked changes you review like an editor's markup, never a rewrite you can't see.</p>
         <ol class="welcome-steps">
-          <li><span class="welcome-step-num">1</span><p><b>Bring your best letter.</b> Add your strongest cover letter as the base — plus your resume or a sample or two so the AI learns your voice.</p></li>
+          <li><span class="welcome-step-num">1</span><p><b>Bring your best letter.</b> Start with a base letter. Add a resume or fill your optional Experience Bank with past letters, project notes and reviews.</p></li>
           <li><span class="welcome-step-num">2</span><p><b>Paste job descriptions.</b> Each job gets its own tailored version, built from your real experience — never invented.</p></li>
           <li><span class="welcome-step-num">3</span><p><b>Review, accept, export.</b> Approve the redlines you like and export ready-to-send .docx files, one by one or all at once.</p></li>
         </ol>
         <div class="welcome-actions">
-          <button id="welcomeTourBtn" type="button" class="welcome-primary">Show me around <span class="welcome-primary-sub">30 sec</span></button>
+          <button id="welcomeTourBtn" type="button" class="welcome-primary">Show me around</button>
           <button id="welcomeSkipBtn" type="button" class="welcome-skip">Skip — I'll explore myself</button>
         </div>
         <p class="welcome-foot">
@@ -461,7 +483,7 @@
 
   <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
   <script src="./mascot.js?v=2026-07-12-1"></script>
-  <script type="module" src="./main.js?v=saved-answers"></script>
+  <script type="module" src="./main.js?v=experience-bank"></script>
 </body>
 
 </html>

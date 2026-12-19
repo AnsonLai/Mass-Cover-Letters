@@ -3,9 +3,31 @@ import { createLocalIndex } from './local-retrieval.js';
 export const SAVED_ANSWERS_KEY = 'samples:saved-answers';
 export const sampleTextKey = storageKey => `${storageKey}:text`;
 
+export function bankFileType(name) {
+  if (typeof name !== 'string') return '';
+  if (/\.docx$/i.test(name)) return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  if (/\.txt$/i.test(name)) return 'text/plain';
+  if (/\.(md|markdown)$/i.test(name)) return 'text/markdown';
+  return '';
+}
+
+export async function readBankText(file, name, loadParagraphs) {
+  const type = bankFileType(name);
+  if (!type) throw new Error('Choose DOCX, TXT or Markdown files.');
+  if (!type.startsWith('text/')) {
+    return (await loadParagraphs(file, name)).map(p => p.text.trim()).filter(Boolean).join('\n\n');
+  }
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer()).trim();
+  if (!text || text.includes('\0')) throw new Error('Choose a nonempty UTF-8 text file.');
+  return text;
+}
+
+export function normalizedAnswer(value) {
+  return value.trim().replace(/\s+/g, ' ').normalize('NFC');
+}
+
 export function sameAnswer(left, right) {
-  const normalize = value => value.trim().replace(/\s+/g, ' ').normalize('NFC');
-  return normalize(left) === normalize(right);
+  return normalizedAnswer(left) === normalizedAnswer(right);
 }
 
 // Only optional material is ranked. Original and current documents have their

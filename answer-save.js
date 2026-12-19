@@ -16,9 +16,9 @@ export function attachAnswerSave({ field, tools, question, save, isSaved }) {
   function refresh() {
     const value = answer();
     const saved = Boolean(value && isSaved(question, value));
-    button.textContent = saving ? 'Saving…' : saved ? '✓ Saved' : 'Save for reuse';
+    button.textContent = saving ? 'Saving…' : saved ? '✓ Saved' : 'Save to Experience Bank';
     button.title = unfinished(value) ? 'Replace bracketed prompts before saving.' :
-      saved ? 'Saved in Optional Sample Letters' : 'Save this answer for future applications in this browser';
+      saved ? 'Saved in your Experience Bank' : 'Save this answer for future applications in this browser';
     button.disabled = saving || !value || unfinished(value) || saved;
     status.textContent = message;
   }

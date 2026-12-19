@@ -1579,7 +1579,8 @@ button:disabled {
 
 .tour-popover p {
   margin: 0;
-  color: var(--muted);
+  color: color-mix(in srgb, var(--ink) 65%, var(--muted));
+  line-height: 1.45;
   font-size: 0.88rem;
 }
 
@@ -2539,9 +2540,10 @@ body:has(#questionsPanel:not([hidden])) .toast-host {
 .questions-form :is(.muted, .field-label) { color: color-mix(in srgb, var(--ink) 55%, var(--muted)); }
 .questions-form textarea { display: block; margin-top: 8px; font-size: 1rem; font-weight: 400; line-height: 1.55; }
 .questions-form button { justify-self: start; }
-.question-composer { display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr) minmax(240px, 30%); }
-.question-input { display: flex; flex-direction: column; font-weight: 700; }
-.question-input textarea { flex: 1 0 auto; padding: 14px; }
+.question-composer { display: grid; gap: 8px 18px; grid-template-columns: minmax(0, 1fr) minmax(240px, 30%); }
+.question-input { display: grid; grid-row: span 2; grid-template-rows: subgrid; font-weight: 700; min-width: 0; }
+.questions-form .question-input textarea { margin: 0; padding: 14px; align-self: stretch; }
+.question-source-title { line-height: 1.55; }
 .question-tools {
   background: var(--panel-soft);
   border: 1px solid var(--line);
@@ -2551,7 +2553,6 @@ body:has(#questionsPanel:not([hidden])) .toast-host {
   flex-direction: column;
   gap: 12px;
 }
-.question-tools strong { font-size: .87rem; }
 .question-sources { display: flex; flex-wrap: wrap; gap: 6px; font-size: .82rem; }
 .question-sources span {
   padding: 3px 9px;
@@ -2660,15 +2661,26 @@ body:has(#questionsPanel:not([hidden])) .toast-host {
   .answer-count:has(+ .answer-jump[hidden]) { grid-column: 1 / -1; }
 }
 .reuse-note { font-size: .85rem; }
-#savedAnswersPanel { margin-top: 12px; font-size: .85rem; overflow-wrap: anywhere; }
-#savedAnswersPanel summary { font-weight: 700; color: var(--brand-strong); cursor: pointer; }
-#savedAnswersPanel ul { list-style: none; padding: 0; max-height: 36vh; overflow-y: auto; }
-#savedAnswersPanel li { border-top: 1px solid var(--line); padding: 12px 0; }
+#experienceBank details { margin-top: 12px; font-size: .85rem; overflow-wrap: anywhere; }
+#experienceBank .panel-title-wrap { flex-wrap: wrap; gap: 4px; }
+#experienceBank .panel-title-wrap .muted { font-size: .75rem; }
+#experienceBank summary { font-weight: 700; color: var(--brand-strong); cursor: pointer; }
+#experienceBank .drop-title { padding-right: 24px; }
+#experienceBank .drop-sub { line-height: 1.5; color: color-mix(in srgb, var(--ink) 45%, var(--muted)); }
+#bankFiles li { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+#bankFiles li button { width: auto; flex: none; }
+.sample-backup p { line-height: 1.5; margin: 8px 0; }
+.sample-backup p:empty { display: none; }
+.backup-actions { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(105px, 1fr)); }
+.backup-actions button { min-height: 40px; }
+#experienceBank ul { list-style: none; padding: 0; max-height: 36vh; overflow-y: auto; }
+#experienceBank li { border-top: 1px solid var(--line); padding: 12px 0; }
 #savedAnswersPanel p { line-height: 1.5; white-space: pre-wrap; }
 .question-results .answer-jump { font-size: .8rem; box-shadow: none; }
 .question-results .answer-jump:hover:not(:disabled) { background: var(--prompt-bg); text-decoration: underline; }
 @container (max-width: 680px) {
-  .question-composer { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .question-composer { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .question-source-title { margin-top: 6px; }
   .question-tools { padding: 12px; gap: 8px; }
   .question-results footer button { min-height: 42px; }
 }

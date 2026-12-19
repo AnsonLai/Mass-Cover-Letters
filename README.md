@@ -6,7 +6,7 @@ Application Station helps you turn one strong base cover letter into many job-sp
 
 - Tailor a single base `.docx` cover letter for each job posting you add.
 - Optionally tailor your resume for each job too.
-- Use sample cover letters to steer voice/style.
+- Use your Experience Bank to bring relevant examples into letters, resumes and application answers.
 - Draft answers to application questions using a resume or letter, with an optional job description.
 - Add optional tailoring preferences under Settings → Additional instructions; they save locally and apply to future cover letters and resumes.
 - Work job-by-job while keeping everything organized in one session.
@@ -20,7 +20,7 @@ Application Station helps you turn one strong base cover letter into many job-sp
 3. Upload your base cover letter (`.docx`).
 4. Optionally upload:
    - Resume (`.docx`)
-   - Sample cover letters
+   - Past letters, reviews or project notes in the Experience Bank
 5. Add a job description.
    - Company and role are optional.
    - You can paste just the full job post and fill details later.
@@ -35,9 +35,19 @@ Upload a resume or letter, then paste one question per line in **Application Que
 
 Questions and edited answers save in this browser for each job. If you start without a job, your draft moves to the first job you add. Removing that job also deletes its draft after confirmation. If another tab changes the source documents, reload before generating again.
 
-Choose **Save for reuse** after checking an answer and filling in its bracketed prompts. This saves a separate copy in this browser. Later edits and deleting the original job leave the saved copy intact. Open **Saved answers** under **Optional Sample Letters** to review or remove it. **Clear Sample Letters** removes uploaded letters only.
+## Experience Bank
+
+Drop past cover letters, project notes, performance reviews or writing samples into **Experience Bank**. You can select multiple DOCX files, UTF-8 plain text files (.txt) and Markdown files (.md or .markdown). Open **Review uploaded files** to remove individual files or clear all uploads. The primary cover letter and resume still require DOCX.
+
+Choose **Save to Experience Bank** after checking an answer and filling in its bracketed prompts. This saves a separate copy in this browser. Later edits and deleting the original job leave the saved copy intact. Open **Saved answers** to review or remove it. **Clear uploaded files** leaves saved answers intact.
 
 Optional examples are selected in the browser for each job or set of questions. The app stores sample text and saved answers in IndexedDB and builds a local BM25 search index when needed. Small collections fit in full. For larger collections, the app selects up to 10,000 characters of excerpts across the questions, excluding duplicate passages. Gemini receives selected text during generation. Searching requires no embedding service or additional API calls.
+
+### Back up your Experience Bank
+
+Open **Export or import bank** and choose **Export backup**. Keep the JSON file private. It contains the original bank files, including any comments and metadata, and the questions and answers you explicitly saved for reuse. Your API key, base letter, resume, jobs and draft answers stay out of the backup.
+
+Choose **Import backup** in another browser or on another computer to merge the contents. The app skips identical files and answers that differ only in spacing. It checks the entire backup before saving anything and supports earlier DOCX-only backups.
 
 ## Typical Workflow
 

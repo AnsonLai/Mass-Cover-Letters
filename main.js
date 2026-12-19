@@ -16,7 +16,7 @@ import {
   normalizeGeminiModel,
   normalizePromptSettings,
   validateGeminiApiKey
-} from './cover-letter-ai.js?v=saved-answers';
+} from './cover-letter-ai.js?v=experience-bank';
 import {
   acceptAllTrackedChangesInZip,
   applyOperationsInBatches,
@@ -38,13 +38,14 @@ import {
 } from './document-store.js?v=2026-12-11-atomic';
 import { readDraftBlob, readDocuments, documentChecks, draftKeyFor } from './wordcraft-drafts.js?v=2026-12-11-atomic';
 import { createTailoringSourceCache } from './tailoring-source-cache.js';
-import { attachAnswerSave } from './answer-save.js';
-import { createSampleSearch, retrieveJobSamples, sameAnswer, sampleTextKey, SAVED_ANSWERS_KEY } from './experience-bank.js';
+import { attachAnswerSave } from './answer-save.js?v=experience-bank';
+import { bankFileType, readBankText, createSampleSearch, retrieveJobSamples, sameAnswer, sampleTextKey, SAVED_ANSWERS_KEY } from './experience-bank.js?v=experience-bank';
+import { exportSamples, readSampleBackup } from './sample-backup.js?v=experience-bank';
 import { questionKey, questionCheck, saveQuestionDraft, questionContext, readQuestionSources } from './question-drafts.js?v=saved-answers';
 import {
   isTourActive,
   startGuidedTour
-} from './tour.js';
+} from './tour.js?v=experience-bank';
 import {
   formatJobDisplayName,
   getReportableEditWarnings,
@@ -61,7 +62,7 @@ import {
   hideProgressStrip,
   setStatusBanner,
   showToast
-} from './ui.js?v=saved-answers';
+} from './ui.js?v=experience-bank';
 
 const AUTHOR_NAME = 'Application Station';
 const RUN_ALL_CONCURRENCY = 2;
@@ -885,6 +886,9 @@ function refreshControls(refs) {
   setActionEnabled(refs, 'downloadMenuBtn', canExportAll);
   setActionEnabled(refs, 'acceptAllChangesBtn', canAcceptPreviewChanges && !state.isRunning);
   setActionEnabled(refs, 'clearSamplesBtn', state.sampleDocuments.length > 0 && !state.isRunning);
+  const canTransfer = sessionReady && !documentActionPending && !state.isRunning && !refs.sampleBackupStatus.hasAttribute('aria-busy');
+  refs.importSamplesBtn.disabled = !canTransfer;
+  refs.exportSamplesBtn.disabled = !canTransfer || !(state.sampleDocuments.length || state.savedAnswers.length);
   setActionEnabled(refs, 'clearApplicationsBtn', state.jobs.length > 0 && !state.isRunning);
   refs.runSelectedBtn.title = canRunSelected ? '' : runDisabledReason;
   refs.runAllBtn.title = canRunAll ? '' : runDisabledReason;
@@ -1019,7 +1023,7 @@ function refreshOnboarding(refs) {
   const progress = getOnboardingProgress(refs);
   const questions = state.previewType === 'questions';
   refs.onboardingStepDocs.querySelector('.onboarding-step-label').textContent = questions
-    ? '2. Upload a resume or letter' : '2. Upload your base cover letter';
+    ? '2. Add a document or use your Experience Bank' : '2. Upload your base cover letter';
   refs.onboardingStepJob.querySelector('.onboarding-step-label').textContent = questions
     ? '3. Paste an application question' : '3. Add one job description';
   refs.onboardingStepGenerate.querySelector('.onboarding-step-label').textContent = questions
@@ -1032,7 +1036,7 @@ function refreshOnboarding(refs) {
 
   const hints = {
     api: 'Open Settings, add your Gemini key, then click Save Key.',
-    docs: questions ? 'Upload a resume or letter (.docx).' : 'Upload your base cover letter (.docx) in Source Documents.',
+    docs: questions ? 'Add a resume, cover letter or Experience Bank file.' : 'Upload your base cover letter (.docx) in Source Documents.',
     job: questions ? 'Paste one application question per line.' : 'Paste a job description and click Add Job.',
     generate: questions ? 'Click Generate Answers to draft your responses.' : 'Click Generate to produce your first tailored output.'
   };
@@ -1131,7 +1135,7 @@ function handleOnboardingPrimaryAction(refs) {
     refs.questionSetupBtn.setAttribute('aria-expanded', 'true');
     jumpToElement(refs.sourcePanel);
     pulseGuideTarget(refs.sourcePanel, { variant: 'section', durationMs: 1700 });
-    setStatusBanner(refs, state.previewType === 'questions' ? 'Upload a resume or letter to continue.' : 'Upload your base cover letter to continue.', 'info');
+    setStatusBanner(refs, state.previewType === 'questions' ? 'Add a resume, cover letter or Experience Bank file.' : 'Upload your base cover letter to continue.', 'info');
     return;
   }
 
@@ -1539,7 +1543,7 @@ function renderQuestionForm(refs, job) {
   if (hasResumeDocument()) sources.push('Resume');
   if (hasBaseDocument()) sources.push('Cover letter');
   const samples = state.sampleDocuments.length;
-  if (samples) sources.push(`${samples} sample letter${samples === 1 ? '' : 's'}`);
+  if (samples) sources.push(`Experience Bank (${samples} file${samples === 1 ? '' : 's'})`);
   if (state.savedAnswers.length) sources.push('Saved answers');
   for (const refresh of draft.saveControls) refresh();
   if (job && ['done', 'partial'].includes(job.status)) sources.push('Tailored documents');
@@ -1550,7 +1554,7 @@ function renderQuestionForm(refs, job) {
     item.textContent = text;
     return item;
   }));
-  if (!sources.length) list.textContent = 'Upload a resume or letter to get started.';
+  if (!sources.length) list.textContent = 'Add a resume, cover letter or Experience Bank file.';
   if (refs.questionsPanel.lastElementChild !== draft.form) {
     refs.questionsPanel.replaceChildren(draft.form);
     for (const [key, data] of detachedEdits) {
@@ -1677,9 +1681,7 @@ function renderUi(refs) {
     ? `Resume: ${state.resumeDocument.fileName}`
     : 'No resume uploaded.';
 
-  refs.samplesFileMeta.textContent = state.sampleDocuments.length > 0
-    ? `${state.sampleDocuments.length} sample letter${state.sampleDocuments.length === 1 ? '' : 's'} loaded.`
-    : 'No sample letters uploaded.';
+  renderBankFiles(refs);
 
   // Uploaded files render as mint chips; their dropzones relax to solid cards.
   refs.baseFileMeta.classList.toggle('has-file', Boolean(state.baseDocument.fileName));
@@ -1864,7 +1866,7 @@ async function restoreSessionState() {
     if (!sampleBlob) continue;
 
     try {
-      const text = restored.json[sampleTextKey(storageKey)] ?? sampleText(await loadParagraphsFromBlob(sampleBlob, fileName));
+      const text = restored.json[sampleTextKey(storageKey)] ?? await readBankText(sampleBlob, fileName, loadParagraphsFromBlob);
       state.sampleDocuments.push({
         id: sampleId,
         fileName,
@@ -1872,7 +1874,7 @@ async function restoreSessionState() {
         text
       });
     } catch (error) {
-      console.warn('[Application Station] Failed to restore sample letter:', error?.message || String(error));
+      console.warn('[Application Station] Failed to restore Experience Bank file:', error?.message || String(error));
     }
   }
 
@@ -2166,17 +2168,17 @@ async function setResumeFile(refs, file) {
 }
 
 async function addSampleFiles(refs, files) {
-  const docxFiles = filterDocxFiles(files);
-  const skippedCount = Math.max(0, Array.from(files || []).length - docxFiles.length);
-  if (docxFiles.length === 0) {
-    setStatusBanner(refs, 'Sample letters must be .docx files.', 'error');
-    return;
-  }
-
   const samples = [];
   const blobs = [];
-  for (const file of docxFiles) {
-    const paragraphs = await loadParagraphsFromBlob(file, file.name);
+  for (const file of files) {
+    if (!bankFileType(file.name)) continue;
+    let text;
+    try {
+      text = await readBankText(file, file.name, loadParagraphsFromBlob);
+    } catch {
+      continue;
+    }
+    if (!text) continue;
     const sampleId = createJobId();
     const storageKey = buildSampleSourceKey(sampleId);
     blobs.push([storageKey, file]);
@@ -2184,8 +2186,12 @@ async function addSampleFiles(refs, files) {
       id: sampleId,
       fileName: file.name,
       storageKey,
-      text: sampleText(paragraphs)
+      text
     });
+  }
+  if (!samples.length) {
+    setStatusBanner(refs, 'Choose a readable DOCX, TXT or Markdown file with text.', 'error');
+    return;
   }
   const sampleDocuments = [...state.sampleDocuments, ...samples];
   await persistSessionState({
@@ -2193,22 +2199,108 @@ async function addSampleFiles(refs, files) {
     json: samples.map(sample => [sampleTextKey(sample.storageKey), sample.text])
   });
 
-  const skippedNote = skippedCount > 0 ? ` (${skippedCount} non-.docx file(s) skipped)` : '';
-  setStatusBanner(refs, `Loaded ${docxFiles.length} sample letter(s) for examples and writing style.${skippedNote}`, 'success');
+  const skippedCount = files.length - samples.length;
+  const skippedNote = skippedCount ? ` Skipped ${skippedCount} unreadable or unsupported.` : '';
+  setStatusBanner(refs, `Added ${samples.length} file${samples.length === 1 ? '' : 's'} to your Experience Bank.${skippedNote}`, skippedCount ? 'warn' : 'success');
   renderUi(refs);
-  setMascotMood('happy', "Nice — I'll study your voice.");
+  setMascotMood('happy', 'I’ll look here for relevant examples.');
 }
 
-async function clearSampleLetters(refs) {
-  if (state.sampleDocuments.length === 0) {
-    setStatusBanner(refs, 'No sample letters to clear.', 'warn');
-    return;
-  }
+function describeSamples(letters, answers) {
+  return `${letters} file${letters === 1 ? '' : 's'} and ${answers} saved answer${answers === 1 ? '' : 's'}`;
+}
 
-  const remove = state.sampleDocuments.flatMap(sample => [sample.storageKey, sampleTextKey(sample.storageKey)]);
-  await persistSessionState({ changes: { sampleDocuments: [] }, remove });
-  setStatusBanner(refs, 'Cleared all sample letters.', 'success');
+async function transferSamples(refs, file = null) {
+  const status = refs.sampleBackupStatus;
+  status.setAttribute('aria-busy', 'true');
+  status.textContent = file ? 'Checking backup…' : 'Preparing backup…';
+  refreshControls(refs);
+  try {
+    await sessionWriteQueue;
+    const samples = state.sampleDocuments;
+    const answers = state.savedAnswers;
+    const revision = sessionRevision;
+    const { blobs, json } = await state.store.readRecords({
+      blobs: samples.map(item => item.storageKey), json: [SESSION_STATE_KEY]
+    });
+    if ((json[SESSION_STATE_KEY]?.revision ?? null) !== revision) {
+      throw new Error('Another tab changed your Experience Bank. Reload this page and try again.');
+    }
+    const originals = samples.map(item => ({ fileName: item.fileName, blob: blobs[item.storageKey] }));
+    if (!file) {
+      const backup = await exportSamples(originals, answers);
+      downloadBlob(backup, `experience-bank-${new Date().toISOString().slice(0, 10)}.json`);
+      status.textContent = `Exported ${describeSamples(samples.length, answers.length)}.`;
+      return;
+    }
+    const imported = await readSampleBackup(file, originals, answers, (blob, name) =>
+      readBankText(blob, name, loadParagraphsFromBlob));
+    if (!imported.letters.length && !imported.answers.length) {
+      status.textContent = imported.skipped ? 'All items are already saved. Nothing changed.' : 'This backup is empty.';
+      return;
+    }
+    const additions = imported.letters.map(({ fileName, text }) => {
+      const id = createJobId();
+      return { id, fileName, storageKey: buildSampleSourceKey(id), text };
+    });
+    // Commit the validated files and search text together.
+    await persistSessionState({
+      changes: { sampleDocuments: [...samples, ...additions] },
+      blobs: additions.map((item, i) => [item.storageKey, imported.letters[i].blob]),
+      json: additions.map(item => [sampleTextKey(item.storageKey), item.text]),
+      changeAnswers: imported.answers.length
+        ? existing => [...existing, ...imported.answers.map(item => ({ ...item, id: createJobId() }))]
+        : undefined
+    });
+    renderUi(refs);
+    status.textContent = `Added ${describeSamples(additions.length, imported.answers.length)}.`;
+    if (imported.skipped) status.textContent += ` Skipped ${imported.skipped} duplicate${imported.skipped === 1 ? '' : 's'}.`;
+    if (!state.store.isPersistent) status.textContent += ' Browser storage is unavailable. These items will only last until reload.';
+  } catch (error) {
+    status.textContent = error.name === 'ConflictError'
+      ? 'Another tab made changes. Reload and try again.'
+      : `${file ? 'Import' : 'Export'} failed. ${error.message}`;
+  } finally {
+    status.removeAttribute('aria-busy');
+    refreshControls(refs);
+  }
+}
+
+function renderBankFiles(refs) {
+  const files = state.sampleDocuments;
+  const panel = refs.bankFiles;
+  const version = files.map(file => file.id).join(',');
+  if (panel.dataset.version === version) return;
+  panel.dataset.version = version;
+  panel.hidden = !files.length;
+  refs.samplesFileMeta.textContent = files.length
+    ? `${files.length} file${files.length === 1 ? '' : 's'} uploaded.` : 'No files uploaded.';
+  const list = panel.querySelector('ul');
+  list.replaceChildren(...files.map(file => {
+    const row = document.createElement('li');
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'secondary-btn mini-btn';
+    remove.textContent = 'Remove';
+    remove.setAttribute('aria-label', `Remove ${file.fileName}`);
+    remove.addEventListener('click', () => runDocumentMutation(refs, () => removeBankFiles(refs, file)));
+    row.append(file.fileName, remove);
+    return row;
+  }));
+}
+
+async function removeBankFiles(refs, file) {
+  const targets = file ? [file] : state.sampleDocuments;
+  if (!targets.length) return;
+  const message = file ? `Remove “${file.fileName}” from your Experience Bank?`
+    : 'Clear all uploaded Experience Bank files? Saved answers will stay in your bank.';
+  if (!confirm(message)) return;
+  const remove = targets.flatMap(sample => [sample.storageKey, sampleTextKey(sample.storageKey)]);
+  const sampleDocuments = file ? state.sampleDocuments.filter(item => item !== file) : [];
+  await persistSessionState({ changes: { sampleDocuments }, remove });
+  setStatusBanner(refs, file ? 'File removed from Experience Bank.' : 'Cleared all uploaded files.', 'success');
   renderUi(refs);
+  (sampleDocuments.length ? refs.bankFiles.querySelector('summary') : refs.samplesDropZone).focus();
 }
 
 async function addSingleJobFromInputs(refs) {
@@ -2590,10 +2682,6 @@ function getApiKeyError(refs) {
   if (!apiKey) return 'Enter a Gemini API key first.';
   if (!hasValidatedApiKey(apiKey)) return 'Validate your Gemini API key in Settings before generating.';
   return null;
-}
-
-function sampleText(paragraphs) {
-  return paragraphs.map(p => p.text.trim()).filter(Boolean).join('\n\n');
 }
 
 function getRunPreconditionError(refs) {
@@ -3094,6 +3182,12 @@ function wireDropZone(refs, dropZoneKey, fileInputKey, onFiles) {
   });
 
   dropZone.addEventListener('click', () => fileInput.click());
+  dropZone.addEventListener('keydown', event => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      fileInput.click();
+    }
+  });
 
   fileInput.addEventListener('change', () => {
     const files = Array.from(fileInput.files || []);
@@ -3378,7 +3472,14 @@ async function init() {
       setStatusBanner(refs, `Couldn’t add this job: ${error?.message || String(error)}`, 'error');
     } finally { refs.addJobBtn.disabled = false; }
   });
-  refs.clearSamplesBtn.addEventListener('click', () => runDocumentMutation(refs, () => clearSampleLetters(refs)));
+  refs.clearSamplesBtn.addEventListener('click', () => runDocumentMutation(refs, () => removeBankFiles(refs)));
+  refs.exportSamplesBtn.addEventListener('click', () => transferSamples(refs));
+  refs.importSamplesBtn.addEventListener('click', () => refs.importSamplesInput.click());
+  refs.importSamplesInput.addEventListener('change', () => {
+    const file = refs.importSamplesInput.files[0];
+    refs.importSamplesInput.value = '';
+    if (file) runDocumentMutation(refs, () => transferSamples(refs, file));
+  });
   refs.clearApplicationsBtn.addEventListener('click', () => runDocumentMutation(refs, () => clearTailoredApplications(refs)));
   refs.previewCoverLetterBtn.addEventListener('click', () => selectPreview(refs, null, 'coverLetter'));
   refs.previewQuestionsBtn.addEventListener('click', () => selectPreview(refs, null, 'questions'));

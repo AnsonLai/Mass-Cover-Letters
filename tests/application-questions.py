@@ -1,5 +1,6 @@
 """Run with python tests/application-questions.py. Requires Playwright and Chrome."""
 
+import base64
 import json
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -40,17 +41,28 @@ def run(browser):
         route.abort()
 
     context.route("**/*", intercept)
-    context.add_init_script("""for (const [key, value] of Object.entries({
+    init = """for (const [key, value] of Object.entries({
       welcomeSeen:'1', onboardingDismissed:'1', geminiApiKey:'abcdef',
       apiKeyValidation:JSON.stringify({fingerprint:'abcdef:6:cdef'})
     })) localStorage.setItem('coverLetterAi.' + key, value);
     window.docx = {async renderAsync() {}};
-    """)
+    """
+    context.add_init_script(init)
     page = context.new_page()
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.set_default_timeout(6000)
     page.goto("http://localhost/")
     page.click("#previewQuestionsBtn")
+    page.click("#settingsBtn")
+    page.click("#onboardingBtn")
+    next_step = page.locator('[data-tour-action="next"]')
+    next_step.click()
+    expect(page.locator(".tour-popover h3")).to_have_text("Build your Experience Bank")
+    next_step.click()
+    expect(page.locator(".tour-popover")).to_contain_text("Import backup")
+    next_step.click()
+    expect(page.locator(".tour-popover")).to_contain_text("Save to Experience Bank")
+    page.click('[data-tour-action="skip"]')
     question = page.locator(".questions-form textarea").first
     field = page.locator(".question-results textarea").first
     submit = page.locator(".questions-form button").first
@@ -120,7 +132,68 @@ def run(browser):
     page.set_input_files("#baseFileInput", ROOT / "tests/fixtures/wordcraft-export-b.docx")
     expect(page.locator("#baseFileMeta")).to_contain_text("export-b")
     page.set_input_files("#sampleFilesInput", ROOT / "tests/fixtures/wordcraft-export-a.docx")
-    expect(page.locator(".question-sources")).to_contain_text("1 sample letter")
+    expect(page.locator(".question-sources")).to_contain_text("Experience Bank (1 file)")
+    page.set_input_files("#sampleFilesInput", [
+        {"name": "review.txt", "mimeType": "text/plain", "buffer": b"Trained six colleagues."},
+        {"name": "project.md", "mimeType": "text/markdown", "buffer": b"## Support\nReduced wait times."}
+    ])
+    expect(page.locator(".question-sources")).to_contain_text("Experience Bank (3 files)")
+    boxes = page.evaluate("""['.question-input textarea','.question-tools'].map(selector => {
+      const rect = document.querySelector(selector).getBoundingClientRect();
+      return [rect.top, rect.bottom];
+    })""")
+    assert boxes[0] == boxes[1]
+    page.click(".sample-backup summary")
+    with page.expect_download() as download:
+        page.click("#exportSamplesBtn")
+    backup = download.value.path().read_bytes()
+    payload = json.loads(backup)
+    assert set(payload) == {"format", "version", "files", "answers"}
+    assert payload["answers"] == [{"question": "Leadership?", "answer": "I assigned shifts."}]
+    assert len(payload["files"]) == 3
+    assert base64.b64decode(payload["files"][0]["content"]) == (ROOT / "tests/fixtures/wordcraft-export-a.docx").read_bytes()
+    assert b"abcdef" not in backup and b"Manage onboarding" not in backup
+
+    fresh = browser.new_context(viewport={"width": 1440, "height": 900})
+    fresh.route("**/*", intercept)
+    fresh.add_init_script(init)
+    restored = fresh.new_page()
+    restored.on("pageerror", lambda error: errors.append(str(error)))
+    restored.goto("http://localhost/")
+    restored.click(".sample-backup summary")
+    expect(restored.locator("#exportSamplesBtn")).to_be_disabled()
+    expect(restored.locator("#importSamplesBtn")).to_be_enabled()
+    def import_backup(content):
+        restored.set_input_files("#importSamplesInput", {
+            "name": "backup.json", "mimeType": "application/json", "buffer": content
+        })
+    broken = json.loads(backup)
+    broken["files"].append({"fileName": "bad.docx", "content": "!!!"})
+    import_backup(json.dumps(broken).encode())
+    report = restored.locator("#sampleBackupStatus")
+    expect(report).to_contain_text("Import failed")
+    expect(restored.locator("#exportSamplesBtn")).to_be_disabled()
+    import_backup(backup)
+    expect(report).to_contain_text("Added 3 files and 1 saved answer.")
+    import_backup(backup)
+    expect(report).to_contain_text("already saved")
+    restored.reload()
+    expect(restored.locator("#samplesFileMeta")).to_contain_text("3 files")
+    expect(restored.locator("#savedAnswersPanel summary")).to_have_text("Saved answers (1)")
+    restored.click("#previewQuestionsBtn")
+    restored.fill(".questions-form textarea", QUESTIONS)
+    with restored.expect_request("**/*:generateContent"):
+        restored.click(".question-tools button")
+    expect(restored.locator(".question-tools button")).to_be_disabled()
+    imported = calls.pop()
+    evidence = json.loads(imported.request.post_data_json["contents"][0]["parts"][0]["text"])
+    assert evidence["savedAnswers"] == ["I assigned shifts."]
+    assert "JOB_A_ORIGINAL" in evidence["sampleLetters"][0]
+    assert "Trained six colleagues." in evidence["sampleLetters"]
+    assert "Reduced wait times." in evidence["sampleLetters"][2]
+    answer(imported)
+    expect(restored.locator(".question-results textarea")).to_have_count(2)
+    fresh.close()
     page.evaluate("""async () => {
       const store = await (await import('/document-store.js')).createDocumentStore();
       const snapshot = await store.getJson('session:state');
@@ -188,6 +261,9 @@ def run(browser):
     expect(question).to_have_value("")
     expect(field).to_have_count(0)
     # A reusable answer is an independent copy, separate from the job and uploads.
+    page.click("#bankFiles summary")
+    page.get_by_role("button", name="Remove review.txt").click()
+    expect(page.locator("#samplesFileMeta")).to_contain_text("2 files")
     page.click("#clearSamplesBtn")
     expect(page.locator("#clearSamplesBtn")).to_be_disabled()
     page.reload()

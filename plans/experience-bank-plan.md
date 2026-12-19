@@ -1,6 +1,6 @@
 # Experience Bank rename plan
 
-Keep **Optional Sample Letters** for the initial release. Once sample uploads and explicit answer saving both work, give them one home under **Experience Bank**. Keep the uploaded letters and saved answers in their existing IndexedDB records. The rename needs no data migration, re-upload, or re-save.
+Implemented as **Experience Bank**. Uploaded documents and saved answers retain their existing IndexedDB records. The bank accepts DOCX, TXT and Markdown files, and supports importing earlier DOCX-only backups. The original rollout checklist follows for reference.
 
 ## Interface and copy
 

@@ -3,12 +3,30 @@ const SPOTLIGHT_PAD = 8;
 
 let activeTour = null;
 
-const TOUR_STEPS = [
+const ALL_STEPS = [
   {
     ref: 'sourcePanel',
     title: 'Start with your best letter',
-    body: 'Everything begins here. Upload your strongest cover letter as the **base** — the AI tailors this letter for every job. Adding your resume and one or two sample letters is optional but helps the AI use your real stories and match your voice.',
+    body: 'Upload a **base cover letter** in Word format for tailoring. Add a resume if you want a tailored resume too. For application questions you can start with just your resume or Experience Bank.',
     preferred: 'right'
+  },
+  {
+    ref: 'experienceBank',
+    title: 'Build your Experience Bank',
+    body: 'Drop in past letters, project notes, reviews or writing samples as **DOCX, TXT or Markdown** files. The app searches them in your browser and sends relevant excerpts to Gemini when you generate.',
+    preferred: 'right'
+  },
+  {
+    ref: 'bankBackup',
+    title: 'Take your bank with you',
+    body: 'Choose **Export backup** to save your uploaded files and saved answers in one private JSON file. **Import backup** merges it into this browser and skips duplicates.',
+    preferred: 'right'
+  },
+  {
+    ref: 'previewQuestionsBtn',
+    title: 'Reuse a strong answer',
+    body: 'In **Application Questions**, paste one question per line and generate. Replace highlighted prompts with your own details, then choose **Save to Experience Bank** to reuse that answer in future applications.',
+    preferred: 'bottom'
   },
   {
     ref: 'jobInputPanel',
@@ -120,6 +138,9 @@ function renderMarkdownish(text) {
 export function startGuidedTour({ refs, onDone } = {}) {
   if (activeTour) activeTour.finish('skipped');
   if (typeof document === 'undefined') return;
+  // The document controls are hidden while drafting application answers.
+  const steps = refs.questionsPanel.hidden ? ALL_STEPS
+    : ALL_STEPS.filter(step => !['runSelectedBtn', 'previewHost', 'downloadBtn'].includes(step.ref));
 
   let index = 0;
   let raf = 0;
@@ -136,7 +157,7 @@ export function startGuidedTour({ refs, onDone } = {}) {
   const getTarget = step => (typeof step.target === 'function' ? step.target(refs) : refs?.[step.ref]) || document.body;
 
   const updatePosition = () => {
-    const target = getTarget(TOUR_STEPS[index]);
+    const target = getTarget(steps[index]);
     const rect = target.getBoundingClientRect();
     const spot = {
       left: Math.max(0, rect.left - SPOTLIGHT_PAD),
@@ -151,7 +172,7 @@ export function startGuidedTour({ refs, onDone } = {}) {
       height: `${spot.height}px`
     });
     const popRect = popover.getBoundingClientRect();
-    const placement = computePopoverPlacement(rect, popRect, { width: window.innerWidth, height: window.innerHeight }, TOUR_STEPS[index].preferred);
+    const placement = computePopoverPlacement(rect, popRect, { width: window.innerWidth, height: window.innerHeight }, steps[index].preferred);
     popover.style.left = `${placement.left}px`;
     popover.style.top = `${placement.top}px`;
   };
@@ -177,21 +198,21 @@ export function startGuidedTour({ refs, onDone } = {}) {
   };
 
   const showStep = nextIndex => {
-    index = clamp(nextIndex, 0, TOUR_STEPS.length - 1);
-    const step = TOUR_STEPS[index];
+    index = clamp(nextIndex, 0, steps.length - 1);
+    const step = steps[index];
     popover.setAttribute('aria-labelledby', `tourTitle${index}`);
     popover.innerHTML = `
-      <span class="tour-step-label">Step ${index + 1} of ${TOUR_STEPS.length}</span>
+      <span class="tour-step-label">Step ${index + 1} of ${steps.length}</span>
       <h3 id="tourTitle${index}">${step.title}</h3>
       <p>${renderMarkdownish(step.body)}</p>
       <div class="tour-actions">
         <button type="button" class="secondary-btn" data-tour-action="back" ${index === 0 ? 'hidden' : ''}>Back</button>
-        <button type="button" class="welcome-primary" data-tour-action="next">${index === TOUR_STEPS.length - 1 ? 'Finish' : 'Next'}</button>
+        <button type="button" class="welcome-primary" data-tour-action="next">${index === steps.length - 1 ? 'Finish' : 'Next'}</button>
         <button type="button" class="welcome-skip" data-tour-action="skip">Skip tour</button>
       </div>`;
     popover.querySelector('[data-tour-action="back"]')?.addEventListener('click', () => showStep(index - 1));
     popover.querySelector('[data-tour-action="next"]')?.addEventListener('click', () => {
-      if (index === TOUR_STEPS.length - 1) finish('completed');
+      if (index === steps.length - 1) finish('completed');
       else showStep(index + 1);
     });
     popover.querySelector('[data-tour-action="skip"]')?.addEventListener('click', () => finish('skipped'));
@@ -207,7 +228,7 @@ export function startGuidedTour({ refs, onDone } = {}) {
       finish('skipped');
     } else if (event.key === 'ArrowRight' || event.key === 'Enter') {
       event.preventDefault();
-      if (index === TOUR_STEPS.length - 1) finish('completed');
+      if (index === steps.length - 1) finish('completed');
       else showStep(index + 1);
     } else if (event.key === 'ArrowLeft' && index > 0) {
       event.preventDefault();

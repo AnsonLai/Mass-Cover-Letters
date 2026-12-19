@@ -64,10 +64,17 @@ export function getUiRefs() {
     resumeFileInput: getById('resumeFileInput'),
     resumeFileMeta: getById('resumeFileMeta'),
     samplesDropZone: getById('samplesDropZone'),
+    experienceBank: getById('experienceBank'),
+    bankBackup: getById('experienceBank').querySelector('.sample-backup summary'),
+    bankFiles: getById('bankFiles'),
     sampleFilesInput: getById('sampleFilesInput'),
     samplesFileMeta: getById('samplesFileMeta'),
     clearSamplesBtn: getById('clearSamplesBtn'),
     savedAnswersPanel: getById('savedAnswersPanel'),
+    exportSamplesBtn: getById('exportSamplesBtn'),
+    importSamplesBtn: getById('importSamplesBtn'),
+    importSamplesInput: getById('importSamplesInput'),
+    sampleBackupStatus: getById('sampleBackupStatus'),
     jobInputPanel: getById('jobInputPanel'),
     jobCompanyInput: getById('jobCompanyInput'),
     jobRoleInput: getById('jobRoleInput'),
@@ -340,7 +347,7 @@ export function renderSelectedJob(refs, job, options = {}) {
     if (options.questions) {
       refs.selectedJobMeta.textContent = options.sourceCount
         ? 'Your documents are ready. You can add a job description for more tailored answers.'
-        : 'Upload a resume or letter to get started. A job description is optional.';
+        : 'Upload a resume, cover letter or Experience Bank file. A job description is optional.';
     }
     refs.recommendationCard.hidden = true;
     refs.recommendationCard.open = false;
