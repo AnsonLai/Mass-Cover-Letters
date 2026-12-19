@@ -184,8 +184,11 @@ async function fetchWithResilience(fetchFn, url, options = {}, {
         await delay(computeBackoffMs(attempt, response));
         continue;
       }
-      return response;
+      // Read the body before the timer is cleared, so a stalled response also times out.
+      const body = response.ok ? await response.json() : await response.text();
+      return { response, body };
     } catch (error) {
+      if (error instanceof SyntaxError) throw error;
       lastError = error?.name === 'AbortError'
         ? new Error(`Request timed out after ${timeoutMs}ms`)
         : error;
@@ -257,13 +260,13 @@ export async function validateGeminiApiKey({
 
   const resolvedModel = normalizeGeminiModel(model);
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models?pageSize=200`;
-  const response = await fetchWithResilience(fetchFn, endpoint, {
+  const { response, body } = await fetchWithResilience(fetchFn, endpoint, {
     method: 'GET',
     headers: { 'x-goog-api-key': normalizedKey }
   }, { timeoutMs: 30000 });
 
   if (!response.ok) {
-    const text = await response.text();
+    const text = body;
     throw attachDebugInfo(
       new Error(`Gemini API ${response.status}: ${text.slice(0, 500)}`),
       {
@@ -277,7 +280,7 @@ export async function validateGeminiApiKey({
     );
   }
 
-  const payload = await response.json();
+  const payload = body;
   const availableModels = (Array.isArray(payload?.models) ? payload.models : [])
     .map(entry => String(entry?.name || '').replace(/^models\//i, '').trim())
     .filter(Boolean);
@@ -439,7 +442,7 @@ async function callGeminiGenerateContent({
   fetchFn = fetch
 }) {
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-  const response = await fetchWithResilience(fetchFn, endpoint, {
+  const { response, body } = await fetchWithResilience(fetchFn, endpoint, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': String(apiKey || '') },
     body: JSON.stringify({
@@ -450,7 +453,7 @@ async function callGeminiGenerateContent({
   });
 
   if (!response.ok) {
-    const text = await response.text();
+    const text = body;
     throw attachDebugInfo(
       new Error(`Gemini API ${response.status}: ${text.slice(0, 500)}`),
       {
@@ -464,7 +467,7 @@ async function callGeminiGenerateContent({
     );
   }
 
-  const payload = await response.json();
+  const payload = body;
   const parts = Array.isArray(payload?.candidates?.[0]?.content?.parts)
     ? payload.candidates[0].content.parts
     : [];

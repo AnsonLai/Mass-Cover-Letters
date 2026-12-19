@@ -239,3 +239,37 @@ test('validateGeminiApiKey retries transient 503 responses before succeeding', a
   assert.equal(result.model, 'gemini-4-hydrogen');
   assert.equal(result.selectedModelAvailable, true);
 });
+
+test('a response that stalls after its headers times out and is retried', { timeout: 20000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let attempts = 0;
+  let settled = false;
+  const request = generateApplicationAnswers({
+    questions: ['Office experience?'], resumeText: 'Excel',
+    fetchFn: async (_, { signal }) => {
+      attempts += 1;
+      return new Response(new ReadableStream({
+        start(controller) {
+          signal.addEventListener('abort', () => controller.error(new DOMException('Aborted', 'AbortError')));
+        }
+      }));
+    }
+  }).catch(error => error).finally(() => { settled = true; });
+  // Three 90-second attempts plus backoff finish well within ten minutes.
+  for (let second = 0; second < 600 && !settled; second += 1) {
+    t.mock.timers.tick(1000);
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.equal(settled, true, 'the request never finished');
+  assert.match((await request).message, /timed out/);
+  assert.equal(attempts, 3);
+});
+
+test('a malformed response body fails without repeating the request', async () => {
+  let attempts = 0;
+  await assert.rejects(generateApplicationAnswers({
+    questions: ['Office experience?'], resumeText: 'Excel',
+    fetchFn: async () => { attempts += 1; return new Response('not json'); }
+  }), SyntaxError);
+  assert.equal(attempts, 1);
+});

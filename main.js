@@ -16,7 +16,7 @@ import {
   normalizeGeminiModel,
   normalizePromptSettings,
   validateGeminiApiKey
-} from './cover-letter-ai.js?v=experience-bank';
+} from './cover-letter-ai.js?v=state-fixes';
 import {
   acceptAllTrackedChangesInZip,
   applyOperationsInBatches,
@@ -62,7 +62,7 @@ import {
   hideProgressStrip,
   setStatusBanner,
   showToast
-} from './ui.js?v=experience-bank';
+} from './ui.js?v=state-fixes';
 
 const AUTHOR_NAME = 'Application Station';
 const RUN_ALL_CONCURRENCY = 2;
@@ -1235,22 +1235,35 @@ function updateQuestionDraft(draft, changes) {
   // An immediate reload can abort IndexedDB before its version check completes.
   // Keep a tab-local copy until the transaction commits.
   draft.pendingVersions ??= new Set();
+  draft.failedVersions ??= new Set();
   const previous = draft.data.version ?? null;
   draft.pendingVersions.add(previous);
   const { data, saved } = saveQuestionDraft(state.store, draft.id, draft.data, changes);
   draft.data = data;
   try {
-    sessionStorage.setItem(key, JSON.stringify({ data, revision: sessionRevision, previous: [...draft.pendingVersions] }));
+    sessionStorage.setItem(key, JSON.stringify({
+      data, revision: sessionRevision, previous: [...new Set([...draft.pendingVersions, draft.savedVersion])]
+    }));
   } catch { /* IndexedDB remains the primary store. */ }
   draft.notice.textContent = 'Saving…';
   saved.then(() => {
     draft.pendingVersions.delete(previous);
+    draft.savedVersion = data.version;
     if (draft.data === data) {
       try { sessionStorage.removeItem(key); } catch { /* Storage may be restricted. */ }
       showQuestionSaveStatus(draft);
     }
   }).catch(error => {
     draft.pendingVersions.delete(previous);
+    draft.failedVersions.add(data.version);
+    if (draft.data !== data) return;
+    // This version was never stored. The next save must build on the one that was.
+    draft.data = { ...data, version: draft.savedVersion };
+    if (error.name === 'ConflictError' && draft.failedVersions.has(previous)) {
+      // Only our own failed save caused this conflict, so save the latest text again.
+      updateQuestionDraft(draft, {});
+      return;
+    }
     draft.notice.textContent = error.name === 'ConflictError'
       ? 'Another tab changed this draft. Copy your edits before reloading.'
       : 'Could not save this draft. Copy your edits before leaving.';
@@ -1274,7 +1287,9 @@ async function restoreQuestionDrafts() {
     const key = pendingQuestionKey(id);
     let pending;
     try { pending = JSON.parse(sessionStorage.getItem(key)); } catch { /* No recovery copy. */ }
-    if (pending?.data && !data && pending.revision !== sessionRevision) {
+    const canApply = pending?.data && pending.revision === sessionRevision
+      && pending.previous?.includes(data?.version ?? null);
+    if (pending?.data && !data && !canApply) {
       const archive = `${key}:recovery:${pending.data.version}`;
       try {
         sessionStorage.setItem(archive, JSON.stringify(pending));
@@ -1283,7 +1298,7 @@ async function restoreQuestionDrafts() {
       } catch { detachedEdits.set(key, pending.data); }
       continue;
     }
-    if (pending?.revision === sessionRevision && pending?.previous?.includes(data?.version ?? null)) {
+    if (canApply) {
       await state.store.atomicUpdate({
         checks: [questionCheck(id, data), { key: SESSION_STATE_KEY, field: 'revision', expected: sessionRevision }],
         json: [[questionKey(id), pending.data]]
@@ -1297,7 +1312,7 @@ async function restoreQuestionDrafts() {
     if (pending && !recovery) {
       try { sessionStorage.removeItem(key); } catch { /* Storage may be restricted. */ }
     }
-    if (data) questionDrafts.set(id, { id, data, recovery });
+    if (data) questionDrafts.set(id, { id, data, recovery, savedVersion: data.version ?? null });
   }
   try {
     const selection = sessionStorage.getItem(questionSelectionKey());
@@ -1515,7 +1530,7 @@ function showDraftConflict(refs, draft) {
 
 function renderQuestionForm(refs, job) {
   const id = job?.id ?? null;
-  if (!questionDrafts.has(id)) questionDrafts.set(id, { id, data: {} });
+  if (!questionDrafts.has(id)) questionDrafts.set(id, { id, data: {}, savedVersion: null });
   const draft = questionDrafts.get(id);
   if (!draft.form) {
     const form = refs.questionsTemplate.content.querySelector('form').cloneNode(true);
@@ -1634,6 +1649,9 @@ async function draftAnswers(refs, draft) {
       { input: input.value, items, edited: false }, latest.checks);
     await saved;
     draft.data = data;
+    draft.savedVersion = data.version;
+    // An earlier failed save may have left a recovery copy that this replaces.
+    try { sessionStorage.removeItem(pendingQuestionKey(id)); } catch { /* Storage may be restricted. */ }
     renderAnswerFields(draft);
     refreshOnboarding(refs);
   } catch (error) {
@@ -1763,6 +1781,8 @@ function createSessionSnapshot(current) {
 
 async function persistSessionState({ changes = {}, jobUpdates = [], checks = [], blobs = [], json = [], remove = [], increment = [], clear = false, changeAnswers } = {}) {
   if (!state.store) return;
+  // Until restore finishes, a snapshot would omit files that are still loading.
+  if (!sessionReady) throw new Error('Your saved applications haven’t finished loading. Wait a moment, or reload this page.');
   const write = sessionWriteQueue.then(async () => {
     // Apply rapid saves against the last committed set, not a stale click-time copy.
     if (changeAnswers) {
@@ -1772,7 +1792,13 @@ async function persistSessionState({ changes = {}, jobUpdates = [], checks = [],
       json = [...json, [SAVED_ANSWERS_KEY, savedAnswers]];
     }
     const current = { ...state, ...changes };
-    current.jobs = current.jobs.map(job => jobUpdates.find(update => update.id === job.id) || job);
+    // Each update returns only the fields it owns, based on the job as it is now.
+    const updatedFields = new Map();
+    for (const { id, change } of jobUpdates) {
+      const job = current.jobs.find(item => item.id === id);
+      if (job) updatedFields.set(job, change(job));
+    }
+    current.jobs = current.jobs.map(job => updatedFields.has(job) ? { ...job, ...updatedFields.get(job) } : job);
     const snapshot = createSessionSnapshot(current);
     snapshot.revision = crypto.randomUUID();
     await state.store.atomicUpdate({
@@ -1781,7 +1807,7 @@ async function persistSessionState({ changes = {}, jobUpdates = [], checks = [],
     });
     sessionRevision = snapshot.revision;
     Object.assign(state, changes);
-    for (const update of jobUpdates) Object.assign(state.jobs.find(job => job.id === update.id), update);
+    for (const [job, fields] of updatedFields) Object.assign(job, fields);
   });
   sessionWriteQueue = write.catch(() => {});
   return write;
@@ -2071,8 +2097,8 @@ async function renderSelectedPreview(refs) {
 async function saveSelectedJobMetadata(refs) {
   const selectedJob = getSelectedJob();
   if (!selectedJob) return;
-  const updatedJob = { ...selectedJob, company: refs.editJobCompanyInput.value.trim(), role: refs.editJobRoleInput.value.trim() };
-  await persistSessionState({ jobUpdates: [updatedJob] });
+  const names = { company: refs.editJobCompanyInput.value.trim(), role: refs.editJobRoleInput.value.trim() };
+  await persistSessionState({ jobUpdates: [{ id: selectedJob.id, change: () => names }] });
   state.editingJobMetaId = null;
   renderUi(refs);
 }
@@ -2320,6 +2346,9 @@ async function addSingleJobFromInputs(refs) {
     setStatusBanner(refs, 'Choose which draft to keep in Application Questions before adding your first job.', 'warn');
     return;
   }
+  // Move what is on screen, including text whose last save failed.
+  const movedData = standalone && Object.keys(standalone.data).length
+    ? { ...standalone.data, version: crypto.randomUUID() } : null;
   if (standalone) {
     standalone.moving = true;
     if (standalone.form) standalone.form.inert = true;
@@ -2329,7 +2358,7 @@ async function addSingleJobFromInputs(refs) {
       changes: { jobs: [...state.jobs, newJob], selectedJobId: state.selectedJobId || newJob.id },
       checks: firstJob ? [questionCheck(null, standalone?.data)] : [],
       remove: firstJob ? [questionKey(null)] : [],
-      json: standalone?.data?.version ? [[questionKey(newJob.id), standalone.data]] : []
+      json: movedData ? [[questionKey(newJob.id), movedData]] : []
     });
   } finally {
     if (standalone) {
@@ -2340,6 +2369,12 @@ async function addSingleJobFromInputs(refs) {
   // Keep standalone answers accessible when the user adds their first posting.
   if (standalone) {
     standalone.id = newJob.id;
+    if (movedData) {
+      standalone.data = movedData;
+      standalone.savedVersion = movedData.version;
+      try { sessionStorage.removeItem(pendingQuestionKey(null)); } catch { /* Storage may be restricted. */ }
+      if (standalone.notice) showQuestionSaveStatus(standalone);
+    }
     questionDrafts.set(newJob.id, standalone);
     questionDrafts.delete(null);
   }
@@ -2497,12 +2532,11 @@ async function acceptAllPreviewRedlines(refs) {
     // can restore it.
     const backupKey = getAcceptBackupKey(storageKey);
     const updatedBlob = await generateBlobFromZip(zip);
-    const updatedJob = {
-      ...selectedJob,
-      hasAcceptBackup: { ...selectedJob.hasAcceptBackup, [isResumePreview ? 'resume' : 'coverLetter']: true }
-    };
     await persistSessionState({
-      jobUpdates: [updatedJob],
+      jobUpdates: [{
+        id: selectedJob.id,
+        change: job => ({ hasAcceptBackup: { ...job.hasAcceptBackup, [isResumePreview ? 'resume' : 'coverLetter']: true } })
+      }],
       checks, blobs: [[backupKey, sourceBlob], [storageKey, updatedBlob]],
       remove: [draftKeyFor(storageKey)], increment: [`${draftKeyFor(storageKey)}:source-version`]
     });
@@ -2552,12 +2586,11 @@ async function undoAcceptAllRedlines(refs) {
   }
 
   try {
-    const updatedJob = {
-      ...selectedJob,
-      hasAcceptBackup: { ...selectedJob.hasAcceptBackup, [isResumePreview ? 'resume' : 'coverLetter']: false }
-    };
     await persistSessionState({
-      jobUpdates: [updatedJob],
+      jobUpdates: [{
+        id: selectedJob.id,
+        change: job => ({ hasAcceptBackup: { ...job.hasAcceptBackup, [isResumePreview ? 'resume' : 'coverLetter']: false } })
+      }],
       checks, blobs: [[storageKey, backupBlob]], remove: [backupKey, draftKeyFor(storageKey)],
       increment: [`${draftKeyFor(storageKey)}:source-version`]
     });
@@ -2570,12 +2603,17 @@ async function undoAcceptAllRedlines(refs) {
   }
 }
 
-async function persistJobResult(job, coverLetterZip, resumeZip, details, checks) {
+async function persistJobResult(job, coverLetterZip, resumeZip, details, checks, inferred) {
   const blobs = [[job.storage.resultKey, await generateBlobFromZip(coverLetterZip)]];
   if (resumeZip) blobs.push([job.storage.resumeResultKey, await generateBlobFromZip(resumeZip)]);
   const keys = [job.storage.resultKey, job.storage.resumeResultKey];
+  const { company, role, description, ...generated } = job;
   await persistSessionState({
-    jobUpdates: [job],
+    // The user can rename a job mid-run. Inferred names only fill blanks.
+    jobUpdates: [{
+      id: job.id,
+      change: live => ({ ...generated, company: live.company || inferred.company, role: live.role || inferred.role })
+    }],
     checks, blobs, json: [[job.storage.detailsKey, details]],
     remove: [
       ...keys.flatMap(key => [draftKeyFor(key), getAcceptBackupKey(key)]),
@@ -2779,12 +2817,12 @@ async function runJob(job, refs, inputs, progressContext) {
     const resumeAiOutput = resumeResponse.value;
 
     // Prefer cover-letter inferences, then fall back to resume inferences.
-    if (!job.company) {
-      job.company = aiOutput.inferredCompany || resumeAiOutput?.inferredCompany || '';
-    }
-    if (!job.role) {
-      job.role = aiOutput.inferredRole || resumeAiOutput?.inferredRole || '';
-    }
+    const inferred = {
+      company: job.company ? '' : aiOutput.inferredCompany || resumeAiOutput?.inferredCompany || '',
+      role: job.role ? '' : aiOutput.inferredRole || resumeAiOutput?.inferredRole || ''
+    };
+    job.company ||= inferred.company;
+    job.role ||= inferred.role;
 
     const prepareOperations = (rawOperations, paragraphs) => {
       const reconciled = reconcileOperationsWithParagraphs(
@@ -2903,7 +2941,7 @@ async function runJob(job, refs, inputs, progressContext) {
       applyWarnings: job.applyWarnings,
       validationError: job.validationError,
       mode: editMode
-    }, inputs.outputChecks.get(job.id));
+    }, inputs.outputChecks.get(job.id), inferred);
 
     const hasWarnings = getReportableEditWarnings(job).length > 0;
     const statusLevel = job.status === 'partial' || hasWarnings ? 'warn' : 'success';
@@ -2913,7 +2951,7 @@ async function runJob(job, refs, inputs, progressContext) {
     const warningNote = hasWarnings
       ? ' Review the edit notes and tracked changes before exporting.'
       : '';
-    const outcomeMessage = `${JOB_STATUS_LABELS[job.status]}: ${formatJobDisplayName(job)} (${job.coverLetterOperationCount} cover letter + ${job.resumeOperationCount} resume operations).${partialNote}${warningNote}`;
+    const outcomeMessage = `${JOB_STATUS_LABELS[job.status]}: ${formatJobDisplayName(liveJob)} (${job.coverLetterOperationCount} cover letter + ${job.resumeOperationCount} resume operations).${partialNote}${warningNote}`;
     if (state.isRunning) showToast(refs, outcomeMessage, statusLevel, statusLevel === 'warn' ? 3600 : 2600);
     else setStatusBanner(refs, outcomeMessage, statusLevel);
     if (job.status === 'partial') {
