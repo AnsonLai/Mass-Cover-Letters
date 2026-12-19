@@ -50,6 +50,7 @@ export function getUiRefs() {
     runAllBtn: getById('runAllBtn'),
     workspace: getById('workspace'),
     sidebar: getById('sidebar'),
+    questionSetupBtn: getById('questionSetupBtn'),
     sidebarResizeHandle: getById('sidebarResizeHandle'),
     downloadBtn: getById('downloadBtn'),
     downloadMenuBtn: getById('downloadMenuBtn'),
@@ -92,6 +93,9 @@ export function getUiRefs() {
     previewModeChip: getById('previewModeChip'),
     previewCoverLetterBtn: getById('previewCoverLetterBtn'),
     previewResumeBtn: getById('previewResumeBtn'),
+    previewQuestionsBtn: getById('previewQuestionsBtn'),
+    questionsPanel: getById('questionsPanel'),
+    questionsTemplate: getById('questionsTemplate'),
     acceptAllChangesBtn: getById('acceptAllChangesBtn'),
     undoAcceptBtn: getById('undoAcceptBtn'),
     previewStatus: getById('previewStatus'),
@@ -200,10 +204,20 @@ export function setModeButtons(refs, mode) {
 }
 
 export function setPreviewTypeButtons(refs, previewType) {
-  const isResume = previewType === 'resume';
-  refs.previewCoverLetterBtn.classList.toggle('active', !isResume);
-  refs.previewResumeBtn.classList.toggle('active', isResume);
-  refs.previewTitle.textContent = isResume ? 'Resume Preview' : 'Cover Letter Preview';
+  const questions = previewType === 'questions';
+  if (questions && refs.questionsPanel.hidden) {
+    refs.questionSetupBtn.setAttribute('aria-expanded', 'false');
+    if (refs.toastHost.dataset.level === 'info') refs.toastHost.classList.remove('visible');
+  }
+  for (const [type, button] of Object.entries({
+    coverLetter: refs.previewCoverLetterBtn, resume: refs.previewResumeBtn, questions: refs.previewQuestionsBtn
+  })) {
+    button.classList.toggle('active', previewType === type);
+    button.setAttribute('aria-pressed', String(previewType === type));
+  }
+  refs.questionsPanel.hidden = !questions;
+  refs.previewHost.hidden = questions;
+  refs.previewTitle.textContent = questions ? 'Draft Answers' : previewType === 'resume' ? 'Resume Preview' : 'Cover Letter Preview';
 }
 
 export function renderJobList(refs, jobs, selectedJobId) {
@@ -320,8 +334,13 @@ export function renderSelectedJob(refs, job, options = {}) {
     refs.selectedJobDisplay.hidden = false;
     refs.jobMetaEditForm.hidden = true;
     refs.editJobMetaBtn.hidden = true;
-    refs.selectedJobTitle.textContent = 'No Job Selected';
+    refs.selectedJobTitle.textContent = options.questions ? 'Application Questions' : 'No Job Selected';
     refs.selectedJobMeta.textContent = 'Add a job description to begin tailoring.';
+    if (options.questions) {
+      refs.selectedJobMeta.textContent = options.sourceCount
+        ? 'Your documents are ready. You can add a job description for more tailored answers.'
+        : 'Upload a resume or letter to get started. A job description is optional.';
+    }
     refs.recommendationCard.hidden = true;
     refs.recommendationCard.open = false;
     refs.recommendationText.textContent = '';
@@ -341,7 +360,7 @@ export function renderSelectedJob(refs, job, options = {}) {
   }
 
   refs.selectedJobTitle.textContent = formatJobDisplayName(job);
-  refs.selectedJobMeta.textContent = [
+  refs.selectedJobMeta.textContent = options.questions ? 'Answers will use this job description for context.' : [
     `${job.operationCount || 0} total operation${job.operationCount === 1 ? '' : 's'}`,
     `${job.coverLetterOperationCount || 0} cover letter`,
     `${job.resumeOperationCount || 0} resume`,

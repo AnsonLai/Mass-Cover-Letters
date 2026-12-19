@@ -10,12 +10,13 @@ import {
   STORAGE_KEYS
 } from './constants.js';
 import {
+  generateApplicationAnswers,
   generateTailoredCoverLetter,
   generateTailoredResume,
   normalizeGeminiModel,
   normalizePromptSettings,
   validateGeminiApiKey
-} from './cover-letter-ai.js';
+} from './cover-letter-ai.js?v=application-questions';
 import {
   acceptAllTrackedChangesInZip,
   applyOperationsInBatches,
@@ -57,7 +58,7 @@ import {
   hideProgressStrip,
   setStatusBanner,
   showToast
-} from './ui.js?v=2026-12-11-atomic';
+} from './ui.js?v=application-questions';
 
 const AUTHOR_NAME = 'Application Station';
 const RUN_ALL_CONCURRENCY = 2;
@@ -958,6 +959,7 @@ function completeWelcome(refs) {
 }
 
 function startTour(refs) {
+  refs.questionSetupBtn.setAttribute('aria-expanded', 'true');
   closeSettingsModal(refs);
   closeWelcomeModal(refs);
   state.onboarding.expanded = false;
@@ -1096,6 +1098,7 @@ function pulseGuideTarget(element, options = {}) {
 }
 
 function handleOnboardingPrimaryAction(refs) {
+  refs.questionSetupBtn.setAttribute('aria-expanded', 'true');
   const progress = getOnboardingProgress(refs);
   if (progress.allComplete) {
     closeOnboardingModal(refs, { dismiss: true });
@@ -1178,6 +1181,95 @@ async function validateApiKeyInput(refs) {
   }
 }
 
+// Keep edits and pending requests scoped to the job, including a standalone form.
+const questionForms = new Map();
+
+function renderQuestionForm(refs, job) {
+  const key = job?.id ?? null;
+  if (!questionForms.has(key)) {
+    const form = refs.questionsTemplate.content.querySelector('form').cloneNode(true);
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      draftAnswers(refs, form, getSelectedJob());
+    });
+    questionForms.set(key, form);
+  }
+  const form = questionForms.get(key);
+  if (refs.questionsPanel.firstElementChild !== form) {
+    refs.questionsPanel.replaceChildren(form);
+    refs.questionsPanel.scrollTop = 0;
+  }
+}
+
+async function draftAnswers(refs, form, job) {
+  const input = form.querySelector('textarea');
+  const button = form.querySelector('button');
+  const status = form.querySelector('[role=status]');
+  const results = form.querySelector('.question-results');
+  const questions = input.value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  if (button.disabled) return;
+  if (!questions.length) {
+    status.textContent = 'Enter a question first.';
+    return;
+  }
+  const keyError = getApiKeyError(refs);
+  if (keyError) {
+    status.textContent = keyError;
+    openSettingsModal(refs);
+    return;
+  }
+  const apiKey = refs.apiKeyInput.value.trim();
+  const promptSettings = { ...state.promptSettings };
+  const sampleLettersText = getSampleLettersText();
+  button.disabled = input.readOnly = true;
+  results.inert = true;
+  status.textContent = 'Drafting answers…';
+  try {
+    const [baseLetterText, resumeText] = await Promise.all(
+      [BASE_SOURCE_KEY, RESUME_SOURCE_KEY].map(async source => {
+        const blob = await effectiveDocumentBlob(source);
+        return blob ? getContextText((await tailoringSources.prepare(source, blob)).paragraphs) : '';
+      })
+    );
+    const answers = await generateApplicationAnswers({
+      questions, job, apiKey, promptSettings, baseLetterText, resumeText, sampleLettersText
+    });
+    results.replaceChildren(...answers.map((answer, index) => {
+      const section = document.createElement('section');
+      const label = document.createElement('label');
+      label.textContent = `${index + 1}. ${questions[index]}`;
+      const field = document.createElement('textarea');
+      field.rows = 3;
+      field.value = answer;
+      label.append(field);
+      const copy = document.createElement('button');
+      copy.type = 'button';
+      copy.className = 'secondary-btn mini-btn';
+      copy.textContent = 'Copy Answer';
+      const feedback = document.createElement('span');
+      feedback.setAttribute('role', 'status');
+      field.addEventListener('input', () => { feedback.textContent = ''; });
+      copy.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(field.value);
+          feedback.textContent = 'Copied';
+        } catch {
+          field.select();
+          feedback.textContent = 'Text selected. Use Copy on your device.';
+        }
+      });
+      section.append(label, copy, feedback);
+      return section;
+    }));
+    button.textContent = 'Replace Answers';
+    status.textContent = `${answers.length} ${answers.length === 1 ? 'answer' : 'answers'} ready to edit. Copy before refreshing or closing this page.`;
+  } catch (error) {
+    status.textContent = error.message || 'Unable to draft answers. Try again.';
+  } finally {
+    results.inert = button.disabled = input.readOnly = false;
+  }
+}
+
 function renderUi(refs) {
   const selectedJob = getSelectedJob();
   const canPreviewResume = hasResumeDocument() || Boolean(selectedJob?.resumeOperationCount > 0);
@@ -1186,9 +1278,16 @@ function renderUi(refs) {
   }
 
   renderJobList(refs, state.jobs, state.selectedJobId);
-  renderSelectedJob(refs, selectedJob, { editing: state.editingJobMetaId === selectedJob?.id });
+  const questions = state.previewType === 'questions';
+  const sourceCount = Number(hasBaseDocument()) + Number(hasResumeDocument()) + state.sampleDocuments.length;
+  renderSelectedJob(refs, selectedJob, { editing: state.editingJobMetaId === selectedJob?.id, questions, sourceCount });
+  refs.questionSetupBtn.textContent = sourceCount ? `Documents (${sourceCount}) and jobs` : 'Upload documents or add a job';
   setPreviewModeChip(refs, selectedJob);
   setPreviewTypeButtons(refs, state.previewType);
+  for (const id of questionForms.keys()) {
+    if (id !== null && !state.jobs.some(job => job.id === id)) questionForms.delete(id);
+  }
+  if (state.previewType === 'questions') renderQuestionForm(refs, selectedJob);
 
   refs.baseFileMeta.textContent = state.baseDocument.fileName
     ? `Base: ${state.baseDocument.fileName}`
@@ -1477,6 +1576,15 @@ async function renderSelectedPreview(refs) {
   const previewVersion = ++selectedPreviewVersion;
   const selectedJob = getSelectedJob();
   const previewType = state.previewType;
+  if (previewType === 'questions') {
+    if (usesWordcraftPreview && wordcraftPreviewModule) {
+      await queueWordcraftPreview(async () => {
+        const editor = await wordcraftPreviewModule;
+        await editor.clearWordcraftPreview(refs.previewHost, () => previewVersion === selectedPreviewVersion);
+      });
+    }
+    return;
+  }
   const isResumePreview = previewType === 'resume';
   const label = isResumePreview ? 'resume' : 'cover letter';
   const resultKey = isResumePreview ? selectedJob?.storage.resumeResultKey : selectedJob?.storage.resultKey;
@@ -1720,9 +1828,15 @@ async function addSingleJobFromInputs(refs) {
   }
 
   const newJob = createCoverLetterJob({ company, role, description });
+  const firstJob = !state.jobs.length;
   await persistSessionState({
     changes: { jobs: [...state.jobs, newJob], selectedJobId: state.selectedJobId || newJob.id }
   });
+  // Keep standalone answers accessible when the user adds their first posting.
+  if (firstJob && questionForms.has(null)) {
+    questionForms.set(newJob.id, questionForms.get(null));
+    questionForms.delete(null);
+  }
 
   refs.jobCompanyInput.value = '';
   refs.jobRoleInput.value = '';
@@ -2049,10 +2163,20 @@ async function repairFailedOperationsOnce({
 // preconditions are satisfied. Centralized so runAllJobs/runSelectedJob can
 // bail out before flipping any job to 'preparing' (B1), and runJob can reset
 // stuck statuses on its belt-and-braces early exits.
-function getRunPreconditionError(refs) {
+function getApiKeyError(refs) {
   const apiKey = refs.apiKeyInput.value.trim();
   if (!apiKey) return 'Enter a Gemini API key first.';
   if (!hasValidatedApiKey(apiKey)) return 'Validate your Gemini API key in Settings before generating.';
+  return null;
+}
+
+function getSampleLettersText() {
+  return state.sampleDocuments.map(doc => getContextText(doc.paragraphs)).filter(Boolean).join('\n\n---\n\n');
+}
+
+function getRunPreconditionError(refs) {
+  const keyError = getApiKeyError(refs);
+  if (keyError) return keyError;
   if (!hasBaseDocument()) return 'Upload a base cover letter first.';
   return null;
 }
@@ -2329,7 +2453,7 @@ async function runGeneration(refs, { batch = false, job = getSelectedJob() } = {
     editMode: state.editMode,
     includeComments: state.includeComments,
     jobMetadata: new Map(jobs.map(({ id, company, role, description }) => [id, { company, role, description }])),
-    sampleLettersText: state.sampleDocuments.map(doc => getContextText(doc.paragraphs)).filter(Boolean).join('\n\n---\n\n')
+    sampleLettersText: getSampleLettersText()
   };
   state.isRunning = true;
   try {
@@ -2554,6 +2678,19 @@ function wireDropZone(refs, dropZoneKey, fileInputKey, onFiles) {
 
 async function init() {
   const refs = getUiRefs();
+  const tabs = refs.previewQuestionsBtn.parentElement;
+  const desktopHeader = tabs.parentElement;
+  const compact = window.matchMedia('(max-width: 1280px)');
+  const placeTabs = () => {
+    if (compact.matches) refs.workspace.prepend(tabs);
+    else desktopHeader.append(tabs);
+  };
+  compact.addEventListener('change', placeTabs);
+  placeTabs();
+  refs.questionSetupBtn.addEventListener('click', () => {
+    const expanded = refs.questionSetupBtn.getAttribute('aria-expanded') === 'true';
+    refs.questionSetupBtn.setAttribute('aria-expanded', String(!expanded));
+  });
   initMascot();
   state.store = await createDocumentStore({ name: document.documentElement.dataset.documentStore || undefined });
 
@@ -2817,6 +2954,7 @@ async function init() {
   refs.clearSamplesBtn.addEventListener('click', () => runDocumentMutation(refs, () => clearSampleLetters(refs)));
   refs.clearApplicationsBtn.addEventListener('click', () => runDocumentMutation(refs, () => clearTailoredApplications(refs)));
   refs.previewCoverLetterBtn.addEventListener('click', () => selectPreview(refs, null, 'coverLetter'));
+  refs.previewQuestionsBtn.addEventListener('click', () => selectPreview(refs, null, 'questions'));
   refs.previewResumeBtn.addEventListener('click', () => {
     if (refs.previewResumeBtn.disabled) return;
     return selectPreview(refs, null, 'resume');

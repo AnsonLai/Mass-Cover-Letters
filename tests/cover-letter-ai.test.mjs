@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
   buildUserSettingsPromptBlock,
+  generateApplicationAnswers,
   generateTailoredCoverLetter,
   generateTailoredResume,
   normalizeGeminiModel,
@@ -12,6 +13,40 @@ import {
   validateGeminiApiKey
 } from '../cover-letter-ai.js';
 import { DEFAULT_GEMINI_MODEL, GEMINI_MODEL_OPTIONS, MAX_PROMPT_GUIDANCE_CHARS } from '../constants.js';
+
+test('application answers use uploaded evidence, job context and style, preserving bracketed prompts', async () => {
+  const questions = ['Office experience?', 'Leadership with a difficult customer?'];
+  const answers = ['I tracked orders in Excel.', '[How did you guide the team?]'];
+  const result = await generateApplicationAnswers({
+    questions, resumeText: 'Excel', baseLetterText: 'Tracked orders', sampleLettersText: 'Retail',
+    job: { role: 'Manager', description: 'Handle complaints', id: 'private' },
+    promptSettings: { voice: 'Conversational' },
+    fetchFn: async (_, options) => {
+      const body = JSON.parse(options.body);
+      const data = JSON.parse(body.contents[0].parts[0].text);
+      assert.deepEqual(data.questions, questions);
+      assert.equal(data.resume, 'Excel');
+      assert.equal(data.coverLetter, 'Tracked orders');
+      assert.equal(data.sampleLetters, 'Retail');
+      assert.deepEqual(data.job, { role: 'Manager', description: 'Handle complaints' });
+      assert.match(data.preferences, /Conversational/);
+      assert.match(body.systemInstruction.parts[0].text, /square brackets/);
+      return Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify({ answers }) }] } }] });
+    }
+  });
+  assert.deepEqual(result, answers);
+});
+
+test('application answers require evidence and reject incomplete or empty answers', async () => {
+  const questions = ['First?', 'Second?'];
+  await assert.rejects(generateApplicationAnswers({ questions }), /Upload a resume/);
+  for (const answers of [['Only one'], ['First', '  '], ['First', 42]]) {
+    await assert.rejects(generateApplicationAnswers({
+      questions, resumeText: 'Excel',
+      fetchFn: async () => Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify({ answers }) }] } }] })
+    }), /one answer per question/);
+  }
+});
 
 test('prompt settings restore legacy preferences and bound malformed or oversized guidance', () => {
   assert.deepEqual(normalizePromptSettings({ model: 'gemini-4-neon' }), {
