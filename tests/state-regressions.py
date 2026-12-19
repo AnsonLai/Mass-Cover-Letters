@@ -1,13 +1,15 @@
 """Run with python tests/state-regressions.py. Requires Playwright and Chrome.
 
-Covers draft recovery after a failed save, and renaming a job while it is
-generating or while the page is loading. Uses synthetic data and mocked Gemini.
+Covers the findings in frontend-state-audit-experience-bank.md: draft recovery,
+renames, queue changes, batch reruns, engine failures, saved answers and setup.
+Uses synthetic data and mocked Gemini.
 Pass test names or an entry page to run only those.
 """
 
 from functools import partial
 from http.server import ThreadingHTTPServer
 import importlib.util
+import json
 from pathlib import Path
 import sys
 from threading import Thread
@@ -23,7 +25,7 @@ ENTRIES = ["index.html", "wordcraft-demo.html"]
 DRAFT = ".questions-form textarea"
 NOTICE = ".questions-form small"
 
-SETUP = """async ({jobs, samples}) => {
+SETUP = """async ({jobs, samples, legacy, second, bare}) => {
   const {createDocumentStore} = await import('/document-store.js');
   const store = await createDocumentStore();
   const session = await store.getJson('session:state');
@@ -33,9 +35,23 @@ SETUP = """async ({jobs, samples}) => {
     await store.putBlob('sample:source:s1', new Blob(['Trained six colleagues.'], {type:'text/plain'}));
     await store.putJson('sample:source:s1:text', 'Trained six colleagues.');
   }
+  if (legacy) {
+    // Files saved by earlier versions have no stored text.
+    session.sampleDocuments = [{id:'old', fileName:'old.docx', storageKey:'sample:source:old'}];
+    await store.putBlob('sample:source:old', await store.getBlob('a:result'));
+  }
+  if (second) {
+    session.jobs.push({...session.jobs[0], id:'b', company:'Second', role:'Analyst', status:second, hasAcceptBackup:{}});
+    await store.putBlob('b:result', await store.getBlob('a:result'));
+  }
+  if (bare) {
+    Object.assign(session, {baseDocument: {}, resumeDocument: {}});
+    for (const key of ['base:source', 'resume:source']) await store.remove(key);
+  }
   await store.putJson('session:state', session);
   store.close();
   localStorage.setItem('coverLetterAi.documentEditing', 'false');
+  localStorage.setItem('coverLetterAi.welcomeSeen', '1');
 }"""
 READ = """async key => {
   const {createDocumentStore} = await import('/document-store.js');
@@ -47,9 +63,11 @@ READ = """async key => {
 
 
 class App:
-    def __init__(self, browser, origin, entry, jobs=True, samples=False):
+    def __init__(self, browser, origin, entry, jobs=True, **setup):
         self.url = f"{origin}/{entry}"
         self.held = None
+        self.engine_down = False
+        self.dialogs = []
         context = browser.new_context(viewport={"width": 1500, "height": 960})
         context.add_init_script(suite.INIT)
 
@@ -57,6 +75,8 @@ class App:
             url = route.request.url
             if url == origin + "/seed":
                 route.fulfill(body="<html></html>", content_type="text/html")
+            elif self.engine_down and "docx-redline" in url:
+                route.abort()
             elif self.held is not None and "docx-redline.bundle" in url:
                 self.held.append(route)
             elif url.startswith(origin + "/"):
@@ -68,10 +88,10 @@ class App:
         self.context = context
         self.page = context.new_page()
         self.page.set_default_timeout(15000)
-        self.page.on("dialog", lambda dialog: dialog.accept())
+        self.page.on("dialog", lambda dialog: (self.dialogs.append(dialog.message), dialog.accept()))
         self.page.goto(origin + "/seed")
         self.page.evaluate(suite.SEED)
-        self.page.evaluate(SETUP, {"jobs": jobs, "samples": samples})
+        self.page.evaluate(SETUP, {"jobs": jobs, **setup})
 
     def wait_ready(self):
         # The button starts enabled in the HTML. The model list shows that startup has begun.
@@ -88,6 +108,19 @@ class App:
 
     def fail_next_save(self, key):
         self.page.evaluate("key => { window.__failure = {key, operation: 'put'}; }", key)
+
+    def select(self, company):
+        self.page.locator(".job-item-main", has_text=company).click()
+        expect(self.page.locator("#selectedJobTitle")).to_contain_text(company)
+
+    def respond(self, response):
+        self.page.wait_for_function("window.__requests.length > 0")
+        self.page.evaluate("""response => {
+          for (const resolve of window.__requests.splice(0)) resolve(new Response(JSON.stringify(response)));
+        }""", response)
+
+    def answer(self, *answers):
+        self.respond({"candidates": [{"content": {"parts": [{"text": json.dumps({"answers": answers})}]}}]})
 
     def rename(self, company):
         self.page.click("#editJobMetaBtn")
@@ -177,9 +210,7 @@ def test_rename_survives_generation(app):
     expect(page.locator("#selectedJobTitle")).to_have_text("Renamed Co - Counsel")
     page.click("#editJobMetaBtn")
     page.fill("#editJobRoleInput", "Half typed")
-    page.evaluate("""response => {
-      for (const resolve of window.__requests.splice(0)) resolve(new Response(JSON.stringify(response)));
-    }""", suite.RESPONSE)
+    app.respond(suite.RESPONSE)
     expect(page.locator("#runSelectedBtn")).to_be_enabled()
     expect(page.locator("#editJobRoleInput")).to_have_value("Half typed")
     page.click("#cancelJobMetaBtn")
@@ -219,6 +250,154 @@ def test_rename_while_loading_keeps_bank(app):
 
 
 test_rename_while_loading_keeps_bank.options = {"samples": True}
+
+
+def test_redo_all_is_labelled(app):
+    """The button says Redo All when a run would replace finished work."""
+    app.open()
+    page = app.page
+    button = page.locator("#runAllBtn")
+    page.click("#runMenuBtn")
+    expect(button).to_have_text("Redo All")
+    expect(button).to_have_attribute("title", "Regenerates every application and replaces any edits you made")
+    button.click()
+    page.wait_for_function("window.__requests.length === 4")
+    expect(button).to_have_text("Redo All")
+    app.respond(suite.RESPONSE)
+    expect(page.locator("#runSelectedBtn")).to_be_enabled()
+    assert [job["status"] for job in page.evaluate(READ, "session:state")["jobs"]] == ["done", "done"]
+    page.fill("#jobDescriptionInput", "Company: Acme")
+    page.click("#addJobBtn")
+    expect(page.locator(".job-item")).to_have_count(3)
+    expect(button).to_have_text("Generate All")
+
+
+test_redo_all_is_labelled.options = {"second": "failed"}
+
+
+def test_engine_failure_keeps_documents(app):
+    """Stored files stay listed, and uploads work once the engine can load."""
+    app.engine_down = True
+    app.open()
+    page = app.page
+    expect(page.locator("#baseFileMeta")).to_contain_text("base.docx (couldn’t be read")
+    expect(page.locator("#resumeFileMeta")).to_contain_text("resume.docx (couldn’t be read")
+    expect(page.locator("#samplesFileMeta")).to_have_text("1 file uploaded.")
+    app.rename("Saved while down")
+    expect(page.locator("#selectedJobTitle")).to_contain_text("Saved while down")
+    app.engine_down = False
+    page.set_input_files("#resumeFileInput", suite.ROOT / "tests/fixtures/wordcraft-export-b.docx")
+    expect(page.locator("#resumeFileMeta")).to_have_text("Resume: wordcraft-export-b.docx")
+    app.open()
+    expect(page.locator("#baseFileMeta")).to_have_text("Base: base.docx")
+    expect(page.locator("#samplesFileMeta")).to_have_text("1 file uploaded.")
+    assert page.evaluate(READ, "session:state")["sampleDocuments"][0]["fileName"] == "old.docx"
+
+
+test_engine_failure_keeps_documents.options = {"legacy": True}
+
+
+def test_saving_answer_keeps_other_draft(app):
+    """Saving to the bank keeps a pending draft. Removing a saved answer rejects it."""
+    app.open()
+    app.questions()
+    page = app.page
+    submit = page.locator(".questions-form [type=submit]")
+    answers = page.locator(".question-results textarea")
+    save = page.locator(".answer-save-button")
+    app.select("Second")
+    page.locator(DRAFT).first.fill("Leadership?")
+    submit.click()
+    app.answer("I led a team of six.")
+    expect(answers).to_have_count(1)
+
+    app.select("Example")
+    page.locator(DRAFT).first.fill("Office skills?")
+    submit.click()
+    page.wait_for_function("window.__requests.length === 1")
+    app.select("Second")
+    save.click()
+    expect(save).to_have_text("✓ Saved")
+    # An edited answer to the same question is added beside the first one.
+    answers.fill("I led a team of eight.")
+    save.click()
+    expect(page.locator("#savedAnswersPanel summary")).to_have_text("Saved answers (2)")
+    app.answer("I use Excel daily.")
+    app.select("Example")
+    expect(answers).to_have_value("I use Excel daily.")
+    saved = page.evaluate(READ, "samples:saved-answers")
+    assert [item["answer"] for item in saved] == ["I led a team of six.", "I led a team of eight."]
+    assert len({item["id"] for item in saved}) == 2
+
+    submit.click()
+    page.wait_for_function("window.__requests.length === 1")
+    page.click("#savedAnswersPanel summary")
+    page.locator("#savedAnswersPanel li button").first.click()
+    expect(page.locator("#savedAnswersPanel summary")).to_have_text("Saved answers (1)")
+    app.answer("Based on a removed answer.")
+    expect(page.locator(".questions-form [role=status]").first).to_contain_text("changed")
+    expect(answers).to_have_value("I use Excel daily.")
+
+
+test_saving_answer_keeps_other_draft.options = {"second": "done"}
+
+
+def test_lone_bracket_can_be_saved(app):
+    """Only a highlighted prompt blocks saving."""
+    app.open()
+    app.questions()
+    page = app.page
+    page.fill(DRAFT, "Range?")
+    page.click(".questions-form [type=submit]")
+    app.answer("[Which range?]")
+    save = page.locator(".answer-save-button")
+    field = page.locator(".question-results textarea")
+    expect(save).to_be_disabled()
+    expect(page.locator(".answer-jump")).to_be_visible()
+    field.fill("Scores in the range 0] to 10")
+    expect(page.locator(".answer-jump")).to_be_hidden()
+    save.click()
+    expect(save).to_have_text("✓ Saved")
+
+
+def test_question_steps_keep_letter_checklist(app):
+    """Finishing the question steps leaves the cover letter checklist available."""
+    app.open()
+    page = app.page
+    app.questions()
+    page.set_input_files("#sampleFilesInput", {"name": "bank.txt", "mimeType": "text/plain", "buffer": b"Trained six."})
+    expect(page.locator("#samplesFileMeta")).to_have_text("1 file uploaded.")
+    page.fill(DRAFT, "Why?")
+    page.click(".questions-form [type=submit]")
+    app.answer("Because I trained six people.")
+    expect(page.locator("#onboardingHint")).to_contain_text("4/4")
+    expect(page.locator("#onboardingModal")).to_be_hidden()
+    page.click("#previewCoverLetterBtn")
+    expect(page.locator("#onboardingModal")).to_be_visible()
+    expect(page.locator("#onboardingHint")).to_contain_text("1/4")
+
+
+test_question_steps_keep_letter_checklist.options = {"jobs": False, "bare": True}
+
+
+def test_add_and_remove_together(app):
+    """Adding and removing at the same moment keeps both changes, in either order."""
+    app.open()
+    page = app.page
+    for removed, order in [("Second", ["remove", "add"]), ("Example", ["add", "remove"])]:
+        page.fill("#jobDescriptionInput", f"Company: After {removed}")
+        page.evaluate("""([removed, order]) => {
+          const card = [...document.querySelectorAll('.job-item')].find(item => item.textContent.includes(removed));
+          const buttons = {add: document.querySelector('#addJobBtn'), remove: card.querySelector('.job-item-remove')};
+          for (const action of order) buttons[action].click();
+        }""", [removed, order])
+        expect(page.locator(".job-item-main", has_text=f"After {removed}")).to_have_count(1)
+        expect(page.locator(".job-item-title", has_text=removed).filter(has_not_text="After")).to_have_count(0)
+    names = [job["company"] for job in page.evaluate(READ, "session:state")["jobs"]]
+    assert names == ["After Second", "After Example"], names
+
+
+test_add_and_remove_together.options = {"second": "done"}
 
 
 def main():

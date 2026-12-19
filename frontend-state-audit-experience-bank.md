@@ -2,7 +2,7 @@
 
 Audited at commit `83d3854` on 2026-12-19. This follows the [original audit](frontend-state-audit.md) and [fix plan](frontend-state-fix-plan.md). It covers the two new features in depth and rechecks the older machines they touch.
 
-**Status:** findings 1, 2, 3 and 5 are fixed. The rest are open. The findings, tables and line links below describe the audited commit, before the fixes. See [Fixes completed](#fixes-completed).
+**Status:** findings 1–10 are fixed. Two of the smaller issues are still open. The findings, tables and line links below describe the audited commit, before the fixes. See [Fixes completed](#fixes-completed).
 
 **How findings were checked.** "Reproduced" means it happened in headless Chrome with synthetic documents, mocked Gemini and an isolated profile. "By reading" means the code path is clear but was not run. At this commit, 109 Node tests, the standalone runner, `tests/application-questions.py` and `tests/phase-three-storage.py` all pass, so none of these findings is caught by a test. The reproductions used the standard preview, not WordCraft.
 
@@ -143,10 +143,17 @@ Saving rejects any `[` or `]` ([answer-save.js:15](answer-save.js#L15)), while h
 | 2 | The request timer now covers reading the response body, so a stalled response times out and retries like any other. This also covers key validation. A malformed body still fails at once. | `tests/cover-letter-ai.test.mjs`, two tests |
 | 3 | Job updates are applied to the job as it is when the write runs, and each one changes only the fields it owns. A finished run fills in company or role only if they are blank. The name form is filled when it opens, not on every render. | `tests/state-regressions.py`, rename during generation |
 | 5 | Session writes are refused until restore finishes. The name form stays open with its text, so it can be saved a moment later. | `tests/state-regressions.py`, rename while loading |
+| 4 | The button reads "Redo All" when nothing is queued, with a tooltip saying it replaces edits. It still redoes every job and does not ask first. This was a product decision. | `test_redo_all_is_labelled` |
+| 6 | A failed engine load is retried on the next document action. Stored files keep their names and show "couldn't be read". Older Experience Bank files with no stored text stay listed too. | `test_engine_failure_keeps_documents` |
+| 7 | Saving an answer no longer rejects a pending draft. Removing a saved answer still does, because the draft may rely on it. The final check and save run in the session queue, so another save in the same tab cannot fall between them. | `test_saving_answer_keeps_other_draft` |
+| 8 | Finishing the question steps no longer dismisses the cover letter checklist. | `test_question_steps_keep_letter_checklist` |
+| 9 | Add Job, Remove and Clear Applications build the new list inside the session queue. | `test_add_and_remove_together` |
+| 10 | Highlighting, saving and backup import share one matched-pair pattern. | `test_lone_bracket_can_be_saved`, `tests/sample-backup.test.mjs` |
 
-The change for 3 also fixes the last item under "Smaller issues". The new tests fail on the audited commit, except the malformed-body check, which guards existing behaviour. There is still no Cancel button, so a fully stalled request takes about four and a half minutes to give up.
+The change for 3 also fixes the last item under "Smaller issues". The change for 7 removes the false "changed in another tab" error for writes made in the same tab. Each new test for a finding failed on the code before its fix. There is still no Cancel button, so a fully stalled request takes about four and a half minutes to give up.
 
-## Suggested order for the rest
+## Still open
 
-1. Decide the intended behaviour for 4 and 7, then fix them.
-2. Fix 6, 8, 9 and 10.
+- Retry on a failed job during a batch changes the selection, then does nothing and shows no message.
+- If storage rejects newly drafted answers, they are lost and never shown.
+- Adding or removing an Experience Bank file still rejects a pending answer draft. The decision on 7 covered saved answers only.

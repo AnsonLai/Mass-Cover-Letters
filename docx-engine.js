@@ -312,7 +312,11 @@ export async function loadEngineDependencies(log = () => { }) {
     }
 
     return module;
-  })();
+  })().catch(error => {
+    // Let the next document action try again after a temporary failure.
+    cachedDepsPromise = null;
+    throw error;
+  });
 
   return cachedDepsPromise;
 }

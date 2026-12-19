@@ -24,7 +24,6 @@ export function questionContext(state, jobId, documents) {
   return JSON.stringify({
     job: job && [job.id, job.company, job.role, job.description],
     samples: state.sampleDocuments.map(sample => sample.storageKey),
-    savedAnswers: state.savedAnswers.map(item => item.id),
     sources: Object.entries(documents).map(([key, doc]) => [key, doc.sourceHash, doc.draftVersion])
   });
 }

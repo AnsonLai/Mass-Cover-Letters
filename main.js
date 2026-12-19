@@ -38,10 +38,10 @@ import {
 } from './document-store.js?v=2026-12-11-atomic';
 import { readDraftBlob, readDocuments, documentChecks, draftKeyFor } from './wordcraft-drafts.js?v=2026-12-11-atomic';
 import { createTailoringSourceCache } from './tailoring-source-cache.js';
-import { attachAnswerSave } from './answer-save.js?v=experience-bank';
-import { bankFileType, readBankText, createSampleSearch, retrieveJobSamples, sameAnswer, sampleTextKey, SAVED_ANSWERS_KEY } from './experience-bank.js?v=experience-bank';
-import { exportSamples, readSampleBackup } from './sample-backup.js?v=experience-bank';
-import { questionKey, questionCheck, saveQuestionDraft, questionContext, readQuestionSources } from './question-drafts.js?v=saved-answers';
+import { attachAnswerSave } from './answer-save.js?v=state-fixes';
+import { bankFileType, readBankText, createSampleSearch, retrieveJobSamples, sameAnswer, sampleTextKey, hasUnfinishedPrompt, PROMPT_PATTERN, SAVED_ANSWERS_KEY } from './experience-bank.js?v=state-fixes';
+import { exportSamples, readSampleBackup } from './sample-backup.js?v=state-fixes';
+import { questionKey, questionCheck, saveQuestionDraft, questionContext, readQuestionSources } from './question-drafts.js?v=state-fixes';
 import {
   isTourActive,
   startGuidedTour
@@ -66,6 +66,7 @@ import {
 
 const AUTHOR_NAME = 'Application Station';
 const RUN_ALL_CONCURRENCY = 2;
+const UNREADABLE_NOTE = ' (couldn’t be read. Reload, or upload it again.)';
 const BASE_SOURCE_KEY = 'base:source';
 const RESUME_SOURCE_KEY = 'resume:source';
 const SAMPLE_SOURCE_KEY_PREFIX = 'sample:source';
@@ -515,6 +516,10 @@ function hasResumeDocument() {
   return Boolean(state.resumeDocument.fileName);
 }
 
+function getQueuedJobs() {
+  return state.jobs.filter(job => ['queued', 'retry'].includes(job.status));
+}
+
 function hasCompletedJobs() {
   return state.jobs.some(job => job.status === 'done' || job.status === 'partial');
 }
@@ -891,7 +896,11 @@ function refreshControls(refs) {
   refs.exportSamplesBtn.disabled = !canTransfer || !(state.sampleDocuments.length || state.savedAnswers.length);
   setActionEnabled(refs, 'clearApplicationsBtn', state.jobs.length > 0 && !state.isRunning);
   refs.runSelectedBtn.title = canRunSelected ? '' : runDisabledReason;
-  refs.runAllBtn.title = canRunAll ? '' : runDisabledReason;
+  const redoesAll = state.jobs.length > 0 && !getQueuedJobs().length;
+  // A run empties the queue as it goes, so keep the label it started with.
+  if (!state.isRunning) refs.runAllBtn.textContent = redoesAll ? 'Redo All' : 'Generate All';
+  refs.runAllBtn.title = !canRunAll ? runDisabledReason
+    : redoesAll ? 'Regenerates every application and replaces any edits you made' : '';
   refs.runMenuBtn.title = canRunAll ? '' : runDisabledReason;
   refs.downloadBtn.title = canExportSelected ? '' : 'Generate a tailored letter first';
   refs.downloadAllBtn.title = canExportAll ? '' : 'Generate a tailored letter first';
@@ -1050,7 +1059,8 @@ function refreshOnboarding(refs) {
   refs.onboardingProgressText.textContent = `Setup ${progress.completeCount}/${progress.totalCount}`;
   refs.onboardingPillBtn.setAttribute('aria-expanded', state.onboarding.expanded ? 'true' : 'false');
 
-  if (progress.allComplete && !state.onboarding.completedToastShown && !state.onboarding.dismissed && !state.onboarding.forcedOpen) {
+  // Finishing the question steps leaves the cover letter steps to do.
+  if (progress.allComplete && !questions && !state.onboarding.completedToastShown && !state.onboarding.dismissed && !state.onboarding.forcedOpen) {
     state.onboarding.completedToastShown = true;
     state.onboarding.dismissed = true;
     setStoredOnboardingDismissed(true);
@@ -1355,7 +1365,7 @@ function createAnswerEditor(field, tools) {
     const text = field.value;
     const words = text.match(/\S+/g)?.length || 0;
     count.textContent = `${words} ${words === 1 ? 'word' : 'words'}`;
-    prompts = [...text.matchAll(/\[[^\[\]]+\]/g)];
+    prompts = [...text.matchAll(PROMPT_PATTERN)];
     jump.hidden = !prompts.length;
     jump.textContent = prompts.length === 1 ? 'Fill in detail' : `${prompts.length} details to fill in`;
     backdrop.replaceChildren();
@@ -1383,7 +1393,7 @@ function createAnswerEditor(field, tools) {
 
 async function saveCompletedAnswer(refs, question, answer) {
   if (!state.store.isPersistent) throw new Error('Browser storage is unavailable. Copy this answer before leaving.');
-  if (!answer.trim() || /[\[\]]/.test(answer)) throw new Error('Finish the answer before saving.');
+  if (!answer.trim() || hasUnfinishedPrompt(answer)) throw new Error('Finish the answer before saving.');
   if (pendingDocumentMutations) throw new Error('Finish the current document change and try again.');
   const entry = { id: crypto.randomUUID(), question, answer };
   await persistSessionState({
@@ -1618,36 +1628,49 @@ async function draftAnswers(refs, draft) {
   const questionSources = [BASE_SOURCE_KEY, RESUME_SOURCE_KEY];
   if (job) questionSources.push(job.storage.resultKey, job.storage.resumeResultKey);
   const readSources = () => readQuestionSources(state, id, questionSources, SESSION_STATE_KEY, () => sessionRevision);
+  let usedAnswers = [];
   const ensureCurrent = snapshot => {
-    if (pendingDocumentMutations || draft.moving || questionDrafts.get(id) !== draft ||
+    // New saved answers are fine. Removing one withdraws material this draft may use.
+    const answerRemoved = usedAnswers.some(used => !state.savedAnswers.some(item => item.id === used.id));
+    if (pendingDocumentMutations || draft.moving || questionDrafts.get(id) !== draft || answerRemoved ||
         questionContext(state, id, snapshot.documents) !== snapshot.context) {
       throw new Error('Documents or job details changed. Generate answers again with the latest information.');
     }
+  };
+  // Runs inside the session queue, so this tab cannot change the session between the check and the write.
+  const recheckSources = async snapshot => {
+    const latest = await readSources();
+    ensureCurrent(snapshot);
+    if (latest.context !== snapshot.context) throw new Error('Documents changed. Generate answers again with the latest information.');
+    return latest;
   };
   button.disabled = input.readOnly = true;
   results.inert = true;
   status.textContent = 'Drafting answers…';
   try {
-    const snapshot = await readSources();
+    const snapshot = await queueSessionWrite(readSources);
+    usedAnswers = state.savedAnswers;
     const { sampleLettersText, savedAnswers } = sampleSearch(state.sampleDocuments, state.savedAnswers)(questions);
     const [baseLetterText, resumeText, currentCoverLetter, currentResume] = await Promise.all(questionSources.map(async source => {
       const blob = snapshot.documents[source].blob;
       return blob ? getContextText((await tailoringSources.prepare(source, blob)).paragraphs) : '';
     }));
-    ensureCurrent(snapshot);
-    await state.store.atomicUpdate({ checks: [...snapshot.checks, questionCheck(id, draft.data)] });
+    await queueSessionWrite(async () => {
+      const { checks } = await recheckSources(snapshot);
+      await state.store.atomicUpdate({ checks: [...checks, questionCheck(id, draft.data)] });
+    });
     ensureCurrent(snapshot);
     const answers = await generateApplicationAnswers({
       questions, job, apiKey, promptSettings, baseLetterText, resumeText, sampleLettersText,
       currentCoverLetter, currentResume, savedAnswers
     });
-    const latest = await readSources();
-    ensureCurrent(snapshot);
-    if (latest.context !== snapshot.context) throw new Error('Documents changed. Generate answers again with the latest information.');
     const items = answers.map((answer, index) => ({ question: questions[index], answer }));
-    const { data, saved } = saveQuestionDraft(state.store, id, draft.data,
-      { input: input.value, items, edited: false }, latest.checks);
-    await saved;
+    const data = await queueSessionWrite(async () => {
+      const { checks } = await recheckSources(snapshot);
+      const write = saveQuestionDraft(state.store, id, draft.data, { input: input.value, items, edited: false }, checks);
+      await write.saved;
+      return write.data;
+    });
     draft.data = data;
     draft.savedVersion = data.version;
     // An earlier failed save may have left a recovery copy that this replaces.
@@ -1692,11 +1715,11 @@ function renderUi(refs) {
   if (state.previewType === 'questions') renderQuestionForm(refs, selectedJob);
 
   refs.baseFileMeta.textContent = state.baseDocument.fileName
-    ? `Base: ${state.baseDocument.fileName}`
+    ? `Base: ${state.baseDocument.fileName}${state.baseDocument.unreadable ? UNREADABLE_NOTE : ''}`
     : 'No base letter uploaded.';
 
   refs.resumeFileMeta.textContent = state.resumeDocument.fileName
-    ? `Resume: ${state.resumeDocument.fileName}`
+    ? `Resume: ${state.resumeDocument.fileName}${state.resumeDocument.unreadable ? UNREADABLE_NOTE : ''}`
     : 'No resume uploaded.';
 
   renderBankFiles(refs);
@@ -1779,11 +1802,19 @@ function createSessionSnapshot(current) {
   };
 }
 
+// Session writes run one at a time, each starting from the last committed state.
+function queueSessionWrite(operation) {
+  const write = sessionWriteQueue.then(operation);
+  sessionWriteQueue = write.catch(() => {});
+  return write;
+}
+
 async function persistSessionState({ changes = {}, jobUpdates = [], checks = [], blobs = [], json = [], remove = [], increment = [], clear = false, changeAnswers } = {}) {
   if (!state.store) return;
   // Until restore finishes, a snapshot would omit files that are still loading.
   if (!sessionReady) throw new Error('Your saved applications haven’t finished loading. Wait a moment, or reload this page.');
-  const write = sessionWriteQueue.then(async () => {
+  return queueSessionWrite(async () => {
+    if (typeof changes === 'function') changes = changes(state);
     // Apply rapid saves against the last committed set, not a stale click-time copy.
     if (changeAnswers) {
       const savedAnswers = changeAnswers(state.savedAnswers);
@@ -1809,8 +1840,6 @@ async function persistSessionState({ changes = {}, jobUpdates = [], checks = [],
     Object.assign(state, changes);
     for (const [job, fields] of updatedFields) Object.assign(job, fields);
   });
-  sessionWriteQueue = write.catch(() => {});
-  return write;
 }
 
 async function restoreSessionState() {
@@ -1864,8 +1893,9 @@ async function restoreSessionState() {
       state.baseDocument.paragraphs = await loadParagraphsFromBlob(baseBlob, state.baseDocument.fileName);
     } catch (error) {
       console.warn('[Application Station] Failed to restore base cover letter:', error?.message || String(error));
-      state.baseDocument.fileName = '';
+      // The file is still stored. Keep its name so a later save cannot lose it.
       state.baseDocument.paragraphs = [];
+      state.baseDocument.unreadable = true;
     }
   }
 
@@ -1877,8 +1907,9 @@ async function restoreSessionState() {
       state.resumeDocument.paragraphs = await loadParagraphsFromBlob(resumeBlob, state.resumeDocument.fileName);
     } catch (error) {
       console.warn('[Application Station] Failed to restore resume:', error?.message || String(error));
-      state.resumeDocument.fileName = '';
+      // The file is still stored. Keep its name so a later save cannot lose it.
       state.resumeDocument.paragraphs = [];
+      state.resumeDocument.unreadable = true;
     }
   }
 
@@ -1891,17 +1922,14 @@ async function restoreSessionState() {
     const sampleBlob = restored.blobs[storageKey];
     if (!sampleBlob) continue;
 
+    const sample = { id: sampleId, fileName, storageKey, text: '' };
     try {
-      const text = restored.json[sampleTextKey(storageKey)] ?? await readBankText(sampleBlob, fileName, loadParagraphsFromBlob);
-      state.sampleDocuments.push({
-        id: sampleId,
-        fileName,
-        storageKey,
-        text
-      });
+      sample.text = restored.json[sampleTextKey(storageKey)] ?? await readBankText(sampleBlob, fileName, loadParagraphsFromBlob);
     } catch (error) {
       console.warn('[Application Station] Failed to restore Experience Bank file:', error?.message || String(error));
+      sample.unreadable = true;
     }
+    state.sampleDocuments.push(sample);
   }
 
   if (!state.jobs.some(job => job.id === state.selectedJobId)) {
@@ -1916,7 +1944,8 @@ async function restoreSessionState() {
       || state.savedAnswers.length > 0
       || state.jobs.length > 0
     ),
-    jobCount: state.jobs.length
+    jobCount: state.jobs.length,
+    unreadable: [state.baseDocument, state.resumeDocument, ...state.sampleDocuments].some(item => item.unreadable)
   };
 }
 
@@ -2355,7 +2384,7 @@ async function addSingleJobFromInputs(refs) {
   }
   try {
     await persistSessionState({
-      changes: { jobs: [...state.jobs, newJob], selectedJobId: state.selectedJobId || newJob.id },
+      changes: current => ({ jobs: [...current.jobs, newJob], selectedJobId: current.selectedJobId || newJob.id }),
       checks: firstJob ? [questionCheck(null, standalone?.data)] : [],
       remove: firstJob ? [questionKey(null)] : [],
       json: movedData ? [[questionKey(newJob.id), movedData]] : []
@@ -2423,8 +2452,15 @@ async function clearTailoredApplications(refs) {
   }
 
   if (!confirmQuestionRemoval(state.jobs)) return;
-  const changes = { jobs: [], selectedJobId: null, previewType: 'coverLetter' };
-  await persistSessionState({ changes, ...jobRemovalWrites(state.jobs) });
+  const removed = state.jobs;
+  await persistSessionState({
+    // Keep a job added while this was being confirmed.
+    changes: current => {
+      const jobs = current.jobs.filter(job => !removed.includes(job));
+      return { jobs, selectedJobId: jobs[0]?.id || null, previewType: 'coverLetter' };
+    },
+    ...jobRemovalWrites(removed)
+  });
 
   setStatusBanner(refs, 'Removed all tailored applications.', 'success');
   renderUi(refs);
@@ -2444,10 +2480,13 @@ async function removeTailoredApplicationById(refs, jobId) {
   if (!await flushEditorBeforeAction(refs)) return;
   if (!confirmQuestionRemoval([job])) return;
 
-  const jobs = state.jobs.filter(item => item.id !== normalizedId);
-  const selectedJobId = state.selectedJobId === normalizedId ? jobs[0]?.id || null : state.selectedJobId;
-  const changes = { jobs, selectedJobId };
-  await persistSessionState({ changes, ...jobRemovalWrites([job]) });
+  await persistSessionState({
+    changes: current => {
+      const jobs = current.jobs.filter(item => item.id !== normalizedId);
+      return { jobs, selectedJobId: current.selectedJobId === normalizedId ? jobs[0]?.id || null : current.selectedJobId };
+    },
+    ...jobRemovalWrites([job])
+  });
   setStatusBanner(refs, `Removed application: ${formatJobDisplayName(job)}`, 'success');
   renderUi(refs);
   await renderSelectedPreview(refs);
@@ -2980,7 +3019,8 @@ async function runJob(job, refs, inputs, progressContext) {
 
 async function runGeneration(refs, { batch = false, job = getSelectedJob() } = {}) {
   if (!sessionReady || state.isRunning || changingDocumentEditing || pendingDocumentMutations > 0) return;
-  const jobs = batch ? state.jobs.filter(item => ['queued', 'retry'].includes(item.status)) : (job ? [job] : []);
+  const jobs = batch ? getQueuedJobs() : (job ? [job] : []);
+  // With nothing queued the button reads Redo All.
   if (batch && jobs.length === 0) {
     jobs.push(...state.jobs.filter(item => ['done', 'partial', 'failed'].includes(item.status)));
   }
@@ -3589,8 +3629,10 @@ async function init() {
     if (!getStoredWelcomeSeen()) setStoredWelcomeSeen(true);
     setStatusBanner(
       refs,
-      `Restored previous session (${restoredSession.jobCount} job${restoredSession.jobCount === 1 ? '' : 's'}).`,
-      'success'
+      restoredSession.unreadable
+        ? 'Restored previous session, but some documents couldn’t be read. Reload to try again.'
+        : `Restored previous session (${restoredSession.jobCount} job${restoredSession.jobCount === 1 ? '' : 's'}).`,
+      restoredSession.unreadable ? 'warn' : 'success'
     );
     await renderSelectedPreview(refs);
   } else {

@@ -22,6 +22,10 @@ export async function readBankText(file, name, loadParagraphs) {
   return text;
 }
 
+// A bracketed detail the applicant still has to fill in. A lone bracket is ordinary text.
+export const PROMPT_PATTERN = /\[[^\[\]]+\]/g;
+export const hasUnfinishedPrompt = value => value.search(PROMPT_PATTERN) !== -1;
+
 export function normalizedAnswer(value) {
   return value.trim().replace(/\s+/g, ' ').normalize('NFC');
 }

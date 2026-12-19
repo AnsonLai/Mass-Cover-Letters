@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { exportSamples, readSampleBackup } from '../sample-backup.js';
-import { readBankText } from '../experience-bank.js';
+import { hasUnfinishedPrompt, readBankText } from '../experience-bank.js';
 
 test('previous DOCX-only backups still import into the Experience Bank', async () => {
   const old = { format: 'application-station.samples', version: 1,
@@ -37,4 +37,9 @@ test('rejects unrelated files, unsupported versions and unfinished answers', asy
   for (const input of [{}, { ...base, version: 99 }, { ...base, answers: [{ question: 'When?', answer: '[date]' }] }]) {
     await assert.rejects(readSampleBackup(new Blob([JSON.stringify(input)]), [], [], null));
   }
+});
+
+test('only a complete bracketed prompt counts as unfinished', () => {
+  for (const value of ['[Which team?]', 'I led [number] people.']) assert.equal(hasUnfinishedPrompt(value), true);
+  for (const value of ['0] to 10', 'range [0', 'array[]', 'Done.']) assert.equal(hasUnfinishedPrompt(value), false);
 });

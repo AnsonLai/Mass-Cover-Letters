@@ -1,5 +1,5 @@
 import { fingerprintBlob } from './wordcraft-drafts.js?v=2026-12-11-atomic';
-import { normalizedAnswer, bankFileType } from './experience-bank.js?v=experience-bank';
+import { normalizedAnswer, bankFileType, hasUnfinishedPrompt } from './experience-bank.js?v=state-fixes';
 
 const FORMAT = 'application-station.samples';
 const VERSION = 2;
@@ -67,7 +67,7 @@ export async function readSampleBackup(file, existingLetters, existingAnswers, e
   }
   const seen = new Set(existingAnswers.map(item => normalizedAnswer(item.answer)));
   for (const record of data.answers) {
-    if (!nonempty(record?.question) || !nonempty(record.answer) || /[\[\]]/.test(record.answer)) {
+    if (!nonempty(record?.question) || !nonempty(record.answer) || hasUnfinishedPrompt(record.answer)) {
       throw new Error('The backup contains an invalid or unfinished answer.');
     }
     const key = normalizedAnswer(record.answer);

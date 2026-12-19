@@ -1,3 +1,5 @@
+import { hasUnfinishedPrompt } from './experience-bank.js?v=state-fixes';
+
 export function attachAnswerSave({ field, tools, question, save, isSaved }) {
   const button = document.createElement('button');
   button.type = 'button';
@@ -12,14 +14,13 @@ export function attachAnswerSave({ field, tools, question, save, isSaved }) {
   let saving = false;
   let message = '';
   const answer = () => field.value.trim();
-  const unfinished = value => /[\[\]]/.test(value);
   function refresh() {
     const value = answer();
     const saved = Boolean(value && isSaved(question, value));
     button.textContent = saving ? 'Saving…' : saved ? '✓ Saved' : 'Save to Experience Bank';
-    button.title = unfinished(value) ? 'Replace bracketed prompts before saving.' :
+    button.title = hasUnfinishedPrompt(value) ? 'Replace bracketed prompts before saving.' :
       saved ? 'Saved in your Experience Bank' : 'Save this answer for future applications in this browser';
-    button.disabled = saving || !value || unfinished(value) || saved;
+    button.disabled = saving || !value || hasUnfinishedPrompt(value) || saved;
     status.textContent = message;
   }
   field.addEventListener('input', () => {
@@ -28,7 +29,7 @@ export function attachAnswerSave({ field, tools, question, save, isSaved }) {
   });
   button.addEventListener('click', async () => {
     const value = answer();
-    if (saving || !value || unfinished(value) || isSaved(question, value)) return;
+    if (saving || !value || hasUnfinishedPrompt(value) || isSaved(question, value)) return;
     saving = true;
     message = '';
     refresh();
