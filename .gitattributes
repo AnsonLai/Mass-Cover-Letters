@@ -1,0 +1,3 @@
+# The editor checks these files against hashes, so Git must not change their line endings.
+vendor/wordcraft/** -text
+vendor/wordcraft-patches/*.patch -text

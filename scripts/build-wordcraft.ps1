@@ -7,13 +7,12 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-# This source revision is the target recorded by GitHub's v0.18.1 release metadata.
+# This source revision is the target recorded by GitHub's v0.21.0 release tag.
 $RepositoryUrl = 'https://github.com/storytold/wordcraft.git'
-$Commit = '079f478bd85df7bcc567e3bafa7d7219096f9c3c'
+$Commit = '261c6192c03d90fe6de6ca2ccd4beae37f865159'
 $PatchName = 'compact-startup.patch'
 $TrunkVersion = '0.21.14'
-# The workspace minimum is 1.90, but its release lockfile resolves packages
-# (notably egui 0.36.2) that require Rust 1.95 or later.
+# The workspace requires Rust 1.95 or later.
 $RustToolchain = 'stable-x86_64-pc-windows-msvc'
 
 $workspaceRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
@@ -151,6 +150,23 @@ try {
     # Trunk 0.21 treats the conventional NO_COLOR=1 flag as a value for its
     # valueless --no-color switch.  Do not inherit it into the build process.
     $env:NO_COLOR = $null
+    # Optimise for size. Upstream's speed setting makes a 127 MB file, and GitHub refuses files over 100 MB.
+    $env:CARGO_PROFILE_RELEASE_OPT_LEVEL = 's'
+    # Panic messages hold source paths. Shorten them, so the published file doesn't name this computer's folders.
+    $separator = [string][char]0x1f
+    $env:CARGO_ENCODED_RUSTFLAGS = @(
+        "--remap-path-prefix=$cargoHome=cargo",
+        "--remap-path-prefix=$cargoTargetDir=target",
+        "--remap-path-prefix=$rustupHome=rustup",
+        "--remap-path-prefix=$tempRoot=wordcraft"
+    ) -join $separator
+    # A dependency has file names too long for Git's default Windows limit. Cargo reads
+    # this setting only from the user's Git configuration, so give the build its own.
+    $buildHome = Join-Path $tempRoot 'home'
+    New-Item -ItemType Directory -Path $buildHome | Out-Null
+    Set-Content -LiteralPath (Join-Path $buildHome '.gitconfig') -Value "[core]`n`tlongpaths = true" -Encoding ascii
+    $previousHome = $env:HOME
+    $env:HOME = $buildHome
     $env:PATH = "$(Join-Path $cargoHome 'bin');$(Join-Path $toolsRoot 'bin');$env:PATH"
 
     if (-not (Test-Path -LiteralPath $cargoExe)) {
@@ -228,6 +244,10 @@ try {
     if (@($files | Where-Object { $_.Extension -eq '.js' -and $_.Name -match '[0-9a-f]{8,}' }).Count -eq 0) {
         throw 'Build validation failed: no hashed JavaScript asset was produced.'
     }
+    $oversized = @($files | Where-Object { $_.Length -gt 100MB })
+    if ($oversized.Count -gt 0) {
+        throw "Build validation failed: GitHub refuses files over 100 MB, and $($oversized[0].Name) is $([math]::Round($oversized[0].Length / 1MB)) MB."
+    }
     [PSCustomObject]@{
         commit = $Commit
         patch = $PatchName
@@ -266,5 +286,6 @@ try {
     Write-Host "Built WordCraft $Commit with $PatchName and installed it at $destination"
 }
 finally {
+    if (Get-Variable previousHome -ErrorAction SilentlyContinue) { $env:HOME = $previousHome }
     Remove-VerifiedChildDirectory -Path $tempRoot -Parent $tempParent -Description 'temporary WordCraft build directory'
 }
