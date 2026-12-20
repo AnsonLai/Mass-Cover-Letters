@@ -13,7 +13,7 @@ const ALL_STEPS = [
   {
     ref: 'experienceBank',
     title: 'Build your Experience Bank',
-    body: 'Drop in past letters, project notes, reviews or writing samples as **DOCX, TXT or Markdown** files. The app searches them in your browser and sends relevant excerpts to Gemini when you generate.',
+    body: 'Drop in past letters, project notes, reviews or writing samples as **DOCX, PDF, TXT or Markdown** files. The app searches them in your browser and sends relevant excerpts to Gemini when you generate.',
     preferred: 'right'
   },
   {

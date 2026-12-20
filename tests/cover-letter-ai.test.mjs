@@ -56,6 +56,7 @@ test('application answers include current documents and preserve evidence from l
       assert.match(instructions, /transferable skills/);
       assert.match(instructions, /at most one/);
       assert.match(instructions, /Do not invent/);
+      assert.match(instructions, /Never claim other people's/);
       return Response.json({ candidates: [{ content: { parts: [{ text: '{"answers":["I coordinated shifts."]}' }] } }] });
     }
   });
@@ -64,6 +65,10 @@ test('application answers include current documents and preserve evidence from l
 test('application answers require evidence and reject incomplete or empty answers', async () => {
   const questions = ['First?', 'Second?'];
   await assert.rejects(generateApplicationAnswers({ questions }), /Upload a resume/);
+  // An earlier question is context, so it cannot stand in for evidence.
+  await assert.rejects(generateApplicationAnswers({
+    questions, savedAnswers: [{ question: 'Earlier question?', answer: ' ' }]
+  }), /Upload a resume/);
   for (const answers of [['Only one'], ['First', '  '], ['First', 42]]) {
     await assert.rejects(generateApplicationAnswers({
       questions, resumeText: 'Excel',

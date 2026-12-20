@@ -196,7 +196,8 @@ export function showToast(refs, message, level = 'info', durationMs = 3200) {
     toastHideTimer = null;
   }
 
-  const timeout = Number(durationMs);
+  // Long messages, such as skipped files with reasons, need longer to read.
+  const timeout = durationMs > 0 ? Math.max(durationMs, Math.min(host.textContent.length * 60, 15000)) : durationMs;
   if (!Number.isFinite(timeout) || timeout <= 0) return;
 
   toastHideTimer = setTimeout(() => {

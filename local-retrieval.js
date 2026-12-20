@@ -18,16 +18,23 @@ const RELATED_TERMS = [
     'adaptability adapt flexible change transition ambiguity',
     'achievement accomplishment success impact outcome result',
     'challenge obstacle difficult difficulty adversity problem troubleshoot',
+    'write wrote written draft',
+    'teach taught train',
 ];
 
 function normalizeWord(word) {
-    if (word.length > 4 && word.endsWith('ies')) return word.slice(0, -3) + 'y';
-    if (word.length > 3 && /[^sui]s$/.test(word)) return word.slice(0, -1);
-    return word;
+    if (word.length > 4 && word.endsWith('ies')) word = word.slice(0, -3) + 'y';
+    else if (word.length > 3 && /[^sui]s$/.test(word)) word = word.slice(0, -1);
+    // Reduce forms such as negotiate, negotiated and negotiation to one stem.
+    for (;;) {
+        const match = word.match(/^(.{4,}?)(ations?|ated?|ating|ions?|ing|ed|ment|er|e)$/);
+        if (!match) return word;
+        word = match[1].length > 4 ? match[1].replace(/([^aeiouylsz])\1$/, '$1') : match[1];
+    }
 }
 
 const relatedGroups = RELATED_TERMS.map(group => group.split(' ').map(normalizeWord));
-const officeTerms = ['excel', 'word', 'outlook', 'powerpoint'];
+const officeTerms = ['excel', 'word', 'outlook', 'powerpoint'].map(normalizeWord);
 
 function tokenize(text) {
     return (text.toLowerCase().normalize('NFKC').replace(/cross[-\s]functional/g, 'crossfunctional')
@@ -81,44 +88,85 @@ function fingerprint(text) {
     return { normalized: words.join(' ') || text, shingles };
 }
 
-function similar(left, right) {
-    if (left.normalized === right.normalized) return true;
-    const smaller = Math.min(left.shingles.size, right.shingles.size);
-    const larger = Math.max(left.shingles.size, right.shingles.size);
-    if (smaller < 6 || smaller < larger * 0.72) return false;
-    let shared = 0;
-    for (const shingle of left.shingles) {
-        if (right.shingles.has(shingle)) shared++;
-    }
-    return shared / larger >= 0.78;
+const isShort = words => words.length < 8;
+export const isShortText = text => isShort(text.normalize('NFKC').match(/[\p{L}\p{N}]+/gu) ?? []);
+
+// Capitalized words inside a sentence, such as an employer's name.
+function findNames(text) {
+    return (text.normalize('NFKC').match(/(?<=[\p{L}\p{N},;:'\u2019&/(-]\s*)(?<![\p{L}\p{N}])\p{Lu}[\p{L}\p{N}]+/gu) ?? [])
+        .map(name => name.toLowerCase());
+}
+
+// Returns a check that rejects text an earlier item already covers. A near-copy is
+// dropped only if it has no word of its own, or is another version of the same item
+// (same group, different ID) that names nobody new. The same story told about another
+// employer is a different fact, not a correction.
+// Short text such as "Six years." only counts as a copy when its context matches too.
+export function createDuplicateFilter() {
+    const exact = new Set();
+    const byShingle = new Map();
+    return ({ id, text, hint = '', group = '' }) => {
+        const { normalized, shingles } = fingerprint(text);
+        const wordList = normalized.split(' ');
+        const key = isShort(wordList) ? `${hint.trim().toLowerCase()}\n${normalized}` : normalized;
+        if (exact.has(key)) return false;
+        const words = new Set(wordList);
+        let names = null;
+        const shared = new Map();
+        for (const shingle of shingles) {
+            for (const earlier of byShingle.get(shingle) ?? []) shared.set(earlier, (shared.get(earlier) ?? 0) + 1);
+        }
+        for (const [earlier, count] of shared) {
+            const smaller = Math.min(earlier.size, shingles.size);
+            const larger = Math.max(earlier.size, shingles.size);
+            if (smaller < 6 || smaller < larger * 0.72 || count / larger < 0.78) continue;
+            const isVersion = group && group === earlier.group && id !== earlier.id &&
+                (names ??= findNames(text)).every(name => earlier.words.has(name));
+            if (isVersion || [...words].every(word => earlier.words.has(word))) return false;
+        }
+        exact.add(key);
+        const entry = { id, group, words, size: shingles.size };
+        for (const shingle of shingles) {
+            if (!byShingle.has(shingle)) byShingle.set(shingle, []);
+            byShingle.get(shingle).push(entry);
+        }
+        return true;
+    };
 }
 
 function shorten(text, limit) {
     if (text.length <= limit) return text;
-    const head = text.slice(0, limit);
+    const mark = ' (\u2026)';
+    const room = limit - mark.length;
+    if (room < 20) return '';
+    const head = text.slice(0, room);
     const end = head.search(/\s+\S*$/);
-    return (end >= limit * 0.8 ? head.slice(0, end) : head).trimEnd();
+    return (end >= room * 0.8 ? head.slice(0, end) : head).trimEnd() + mark;
 }
 
+// List preferred records first. `group` links versions of one item, and the earliest listed is kept.
 export function createLocalIndex(records) {
     const sources = [];
     const chunks = [];
     const postings = new Map();
+    const isNewSource = createDuplicateFilter();
+    const isNewChunk = createDuplicateFilter();
     let totalWords = 0;
 
-    for (const { id, text, hint = '' } of records) {
+    for (const { id, text, hint = '', group = '', turn = 0 } of records) {
         const cleaned = text.trim();
-        if (!cleaned) continue;
-        sources.push({ id, text: cleaned, fingerprint: fingerprint(cleaned) });
+        if (!cleaned || !isNewSource({ id, text: cleaned, hint, group })) continue;
+        sources.push({ id, text: cleaned });
         const hintWords = new Set(tokenize(hint));
-        for (const excerpt of chunkText(cleaned)) {
+        for (const [position, excerpt] of chunkText(cleaned).entries()) {
+            if (!isNewChunk({ id, text: excerpt, hint, group })) continue;
             const words = tokenize(excerpt);
             const frequencies = new Map();
             for (const word of words) frequencies.set(word, (frequencies.get(word) ?? 0) + 1);
             for (const word of hintWords) {
                 frequencies.set(word, (frequencies.get(word) ?? 0) + 0.5);
             }
-            const chunk = { id, text: excerpt, fingerprint: fingerprint(excerpt), length: words.length };
+            const chunk = { id, text: excerpt, position, turn, order: chunks.length, length: words.length };
             totalWords += chunk.length;
             chunks.push(chunk);
             for (const [word, count] of frequencies) {
@@ -128,6 +176,9 @@ export function createLocalIndex(records) {
         }
     }
 
+    // Opening passages of every record first, so leftover space is shared between records.
+    // `turn` lets two kinds of record alternate instead of one kind using all the space.
+    const spread = [...chunks].sort((left, right) => left.position - right.position || left.turn - right.turn);
     const averageLength = totalWords / chunks.length || 1;
 
     function rank(query) {
@@ -148,6 +199,9 @@ export function createLocalIndex(records) {
     function search(queries, { maxChars = 10000 } = {}) {
         const budget = Math.floor(maxChars);
         if (!Number.isFinite(budget) || budget <= 0 || !sources.length) return [];
+        if (sources.reduce((length, source) => length + source.text.length, 0) <= budget) {
+            return sources.map(({ id, text }) => ({ id, text }));
+        }
         const selected = [];
         const considered = new Set();
         let remaining = budget;
@@ -155,7 +209,6 @@ export function createLocalIndex(records) {
         function add(chunk, limit = remaining) {
             if (considered.has(chunk)) return false;
             considered.add(chunk);
-            if (selected.some(item => similar(item.fingerprint, chunk.fingerprint))) return false;
             const text = shorten(chunk.text, Math.min(limit, remaining));
             if (!text) return false;
             selected.push({ ...chunk, text });
@@ -163,36 +216,33 @@ export function createLocalIndex(records) {
             return true;
         }
 
-        if (sources.reduce((length, source) => length + source.text.length, 0) <= budget) {
-            sources.forEach(source => add(source));
-        } else {
-            const ranked = queries.filter(query => query.trim()).map(rank).filter(list => list.length);
-            // Reserve room for one ranked excerpt per question before spending on extra matches.
-            ranked.forEach((list, index) => {
-                const limit = Math.floor(remaining / (ranked.length - index));
-                if (limit > 0) list.some(chunk => add(chunk, limit));
-            });
-            let added = true;
-            while (remaining > 0 && added) {
-                added = false;
-                for (const list of ranked) {
-                    if (remaining > 0 && list.some(chunk => add(chunk))) added = true;
-                }
-            }
-            // An empty or weak query still gets source material, spread across records.
-            if (!selected.length) {
-                const seenSources = new Set();
-                for (const chunk of chunks) {
-                    if (remaining <= 0) break;
-                    if (!seenSources.has(chunk.id) && add(chunk)) seenSources.add(chunk.id);
-                }
-                for (const chunk of chunks) {
-                    if (remaining <= 0) break;
-                    add(chunk);
-                }
+        const ranked = queries.filter(query => query.trim()).map(rank).filter(list => list.length);
+        // Reserve room for one ranked excerpt per question before spending on extra matches.
+        ranked.forEach((list, index) => {
+            const limit = Math.floor(remaining / (ranked.length - index));
+            if (limit > 0) list.some(chunk => add(chunk, limit));
+        });
+        let added = true;
+        while (remaining > 0 && added) {
+            added = false;
+            for (const list of ranked) {
+                if (remaining > 0 && list.some(chunk => add(chunk))) added = true;
             }
         }
-        return selected.map(({ id, text }) => ({ id, text }));
+        // Wording often differs from the question, so use leftover space for passages that did not match.
+        // Only cut a passage short when nothing matched at all.
+        const matched = selected.length > 0;
+        for (const chunk of spread) {
+            if (remaining <= 0) break;
+            if (!matched || chunk.text.length <= remaining) add(chunk);
+        }
+        selected.sort((left, right) => left.order - right.order);
+        // Flag a passage that skips over text from the same record.
+        return selected.map(({ id, text, position }, index) => {
+            const before = selected[index - 1];
+            const gap = before?.id === id && before.position !== position - 1;
+            return { id, text, ...(gap && { gap }) };
+        });
     }
 
     return { search };

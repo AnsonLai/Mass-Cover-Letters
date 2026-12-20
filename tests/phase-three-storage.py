@@ -98,6 +98,8 @@ async () => {
 
 
 class Handler(SimpleHTTPRequestHandler):
+    # Reuse connections. One per file can use up the sockets Windows allows.
+    protocol_version = "HTTP/1.1"
     extensions_map = {**SimpleHTTPRequestHandler.extensions_map, ".mjs": "application/javascript", ".js": "application/javascript"}
 
     def log_message(self, *_args):

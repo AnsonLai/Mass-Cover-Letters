@@ -1,4 +1,4 @@
-import { hasUnfinishedPrompt } from './experience-bank.js?v=state-fixes';
+import { hasUnfinishedPrompt } from './experience-bank.js?v=bank-fixes';
 
 export function attachAnswerSave({ field, tools, question, save, isSaved }) {
   const button = document.createElement('button');
@@ -34,7 +34,7 @@ export function attachAnswerSave({ field, tools, question, save, isSaved }) {
     message = '';
     refresh();
     try {
-      await save(question, value);
+      message = await save(question, value) || '';
       if (answer() !== value) message = 'Previous answer saved.';
     } catch (error) {
       message = error.name === 'ConflictError' ? 'Another tab made changes. Reload before saving.' : error.message || 'Could not save. Please try again.';

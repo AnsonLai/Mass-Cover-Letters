@@ -16,7 +16,7 @@ import {
   normalizeGeminiModel,
   normalizePromptSettings,
   validateGeminiApiKey
-} from './cover-letter-ai.js?v=state-fixes';
+} from './cover-letter-ai.js?v=bank-fixes';
 import {
   acceptAllTrackedChangesInZip,
   applyOperationsInBatches,
@@ -36,16 +36,19 @@ import {
 import {
   createDocumentStore
 } from './document-store.js?v=2026-12-11-atomic';
-import { readDraftBlob, readDocuments, documentChecks, draftKeyFor } from './wordcraft-drafts.js?v=2026-12-11-atomic';
+import { fingerprintBlob, readDraftBlob, readDocuments, documentChecks, draftKeyFor } from './wordcraft-drafts.js?v=2026-12-11-atomic';
 import { createTailoringSourceCache } from './tailoring-source-cache.js';
-import { attachAnswerSave } from './answer-save.js?v=state-fixes';
-import { bankFileType, readBankText, createSampleSearch, retrieveJobSamples, sameAnswer, sampleTextKey, hasUnfinishedPrompt, PROMPT_PATTERN, SAVED_ANSWERS_KEY } from './experience-bank.js?v=state-fixes';
-import { exportSamples, readSampleBackup } from './sample-backup.js?v=state-fixes';
-import { questionKey, questionCheck, saveQuestionDraft, questionContext, readQuestionSources } from './question-drafts.js?v=state-fixes';
+import { attachAnswerSave } from './answer-save.js?v=bank-fixes';
+import {
+  readBankText, createSampleSearch, retrieveJobSamples, normalizedAnswer, sampleTextKey, hasUnfinishedPrompt,
+  PROMPT_PATTERN, SAVED_ANSWERS_KEY, olderVersions, isAnswerSaved, saveAnswer, editAnswer, markAnswerChecked
+} from './experience-bank.js?v=bank-fixes';
+import { exportSamples, readSampleBackup } from './sample-backup.js?v=bank-fixes';
+import { questionKey, questionCheck, saveQuestionDraft, questionContext, readQuestionSources } from './question-drafts.js?v=bank-fixes';
 import {
   isTourActive,
   startGuidedTour
-} from './tour.js?v=experience-bank';
+} from './tour.js?v=bank-fixes';
 import {
   formatJobDisplayName,
   getReportableEditWarnings,
@@ -62,7 +65,7 @@ import {
   hideProgressStrip,
   setStatusBanner,
   showToast
-} from './ui.js?v=state-fixes';
+} from './ui.js?v=bank-fixes';
 
 const AUTHOR_NAME = 'Application Station';
 const RUN_ALL_CONCURRENCY = 2;
@@ -1392,51 +1395,130 @@ function createAnswerEditor(field, tools) {
   return editor;
 }
 
-async function saveCompletedAnswer(refs, question, answer) {
+async function saveCompletedAnswer(refs, question, answer, unreviewed) {
   if (!state.store.isPersistent) throw new Error('Browser storage is unavailable. Copy this answer before leaving.');
   if (!answer.trim() || hasUnfinishedPrompt(answer)) throw new Error('Finish the answer before saving.');
   if (pendingDocumentMutations) throw new Error('Finish the current document change and try again.');
-  const entry = { id: crypto.randomUUID(), question, answer };
-  await persistSessionState({
-    changeAnswers: items => items.some(item => sameAnswer(item.answer, answer)) ? items : [...items, entry]
-  });
+  await persistSessionState({ changeAnswers: items => saveAnswer(items, { question, answer, unreviewed }) });
+  protectBankStorage();
   renderUi(refs);
+}
+
+// Ask the browser not to evict the bank when disk space runs low. Asked once per
+// visit, and only after something was saved, because Firefox shows a prompt.
+let storageProtectionRequested = false;
+function protectBankStorage() {
+  if (storageProtectionRequested || !state.store.isPersistent) return;
+  storageProtectionRequested = true;
+  navigator.storage?.persist?.().catch(() => {});
+}
+
+// Text being edited in the bank, by answer ID. Kept here so redrawing the list cannot lose it.
+const savedAnswerEdits = new Map();
+function warnAboutUnsavedAnswers(event) {
+  const unsaved = state.savedAnswers.some(item => savedAnswerEdits.has(item.id)
+    && savedAnswerEdits.get(item.id).trim() !== item.answer.trim());
+  if (unsaved) event.preventDefault();
 }
 
 function renderSavedAnswers(refs) {
   const panel = refs.savedAnswersPanel;
   panel.hidden = !state.savedAnswers.length;
-  const version = state.savedAnswers.map(item => item.id).join(',');
+  const version = JSON.stringify(state.savedAnswers.map(item => [item.id, item.savedAt, item.unreviewed]));
   if (panel.dataset.version === version) return;
   panel.dataset.version = version;
   panel.querySelector('summary').textContent = `Saved answers (${state.savedAnswers.length})`;
   const list = panel.querySelector('ul');
+  const older = olderVersions(state.savedAnswers);
+  const makeButton = (text, label, onClick) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'secondary-btn mini-btn';
+    button.textContent = text;
+    button.setAttribute('aria-label', label);
+    button.addEventListener('click', onClick);
+    return button;
+  };
   list.replaceChildren(...state.savedAnswers.map((item, index) => {
     const row = document.createElement('li');
+    const focusRow = () => (list.children[index] || list.lastElementChild)?.querySelector('button') || refs.samplesDropZone;
+    const change = async (button, changeAnswers, done, failed) => {
+      button.disabled = true;
+      try {
+        await persistSessionState({ changeAnswers });
+        savedAnswerEdits.delete(item.id);
+        renderUi(refs);
+        focusRow().focus();
+        showToast(refs, done, 'success');
+      } catch (error) {
+        button.disabled = false;
+        showToast(refs, error.name === 'ConflictError' || !state.savedAnswers.some(entry => entry.id === item.id)
+          ? 'Another tab made changes. Copy any edits, then reload.' : failed, 'error');
+      }
+    };
     const question = document.createElement('strong');
     question.textContent = item.question;
-    const text = document.createElement('p');
-    text.textContent = item.answer;
-    const remove = document.createElement('button');
-    remove.type = 'button';
-    remove.className = 'secondary-btn mini-btn';
-    remove.textContent = 'Remove answer';
-    remove.setAttribute('aria-label', `Remove saved answer for ${item.question}`);
-    remove.addEventListener('click', async () => {
-      if (!confirm('Remove this answer from future applications? Your draft will stay unchanged.')) return;
-      remove.disabled = true;
-      try {
-        await persistSessionState({ changeAnswers: items => items.filter(entry => entry.id !== item.id) });
-        renderUi(refs);
-        const next = list.children[index] || list.lastElementChild;
-        (next?.querySelector('button') || refs.samplesDropZone).focus();
-        showToast(refs, 'Saved answer removed.', 'success');
-      } catch (error) {
-        remove.disabled = false;
-        showToast(refs, error.name === 'ConflictError' ? 'Another tab made changes. Reload before removing this answer.' : 'Could not remove the saved answer.', 'error');
+
+    const show = () => {
+      const actions = document.createElement('div');
+      actions.className = 'saved-answer-actions';
+      if (savedAnswerEdits.has(item.id)) {
+        const closeEditor = () => {
+          savedAnswerEdits.delete(item.id);
+          show();
+          focusRow().focus();
+        };
+        const field = document.createElement('textarea');
+        field.rows = 6;
+        field.value = savedAnswerEdits.get(item.id);
+        field.setAttribute('aria-label', `Saved answer for ${item.question}`);
+        const save = makeButton('Save changes', `Save changes to the answer for ${item.question}`, () => {
+          const answer = field.value.trim();
+          if (answer === item.answer.trim()) return closeEditor();
+          change(save, items => editAnswer(items, item.id, answer), 'Saved answer updated.', 'Could not save your changes. Please try again.');
+        });
+        const update = () => {
+          savedAnswerEdits.set(item.id, field.value);
+          const unfinished = hasUnfinishedPrompt(field.value);
+          save.disabled = !field.value.trim() || unfinished;
+          save.title = unfinished ? 'Replace bracketed prompts before saving.' : '';
+        };
+        field.addEventListener('input', update);
+        update();
+        actions.append(save, makeButton('Cancel', `Cancel editing the answer for ${item.question}`, closeEditor));
+        row.replaceChildren(question, field, actions);
+        return;
       }
-    });
-    row.append(question, text, remove);
+      const text = document.createElement('p');
+      text.textContent = item.answer;
+      row.replaceChildren(question, text);
+      for (const message of [
+        older.has(item.id) && 'Older version. A newer one is used instead.',
+        item.unreviewed && 'Saved as Gemini wrote it. Check the facts before you rely on it.'
+      ].filter(Boolean)) {
+        const note = document.createElement('p');
+        note.className = 'saved-answer-note';
+        note.textContent = message;
+        row.append(note);
+      }
+      actions.append(makeButton('Edit', `Edit saved answer for ${item.question}`, () => {
+        savedAnswerEdits.set(item.id, item.answer);
+        show();
+        row.querySelector('textarea').focus();
+      }));
+      if (item.unreviewed) {
+        const checked = makeButton('Mark as checked', `Mark the answer for ${item.question} as checked`, () =>
+          change(checked, items => markAnswerChecked(items, item.id), 'Answer marked as checked.', 'Could not update the saved answer.'));
+        actions.append(checked);
+      }
+      const remove = makeButton('Remove answer', `Remove saved answer for ${item.question}`, () => {
+        if (!confirm('Remove this answer from future applications? Your draft will stay unchanged.')) return;
+        change(remove, items => items.filter(entry => entry.id !== item.id), 'Saved answer removed.', 'Could not remove the saved answer.');
+      });
+      actions.append(remove);
+      row.append(actions);
+    };
+    show();
     return row;
   }));
 }
@@ -1468,7 +1550,7 @@ function renderAnswerFields(draft) {
     field.addEventListener('input', () => {
       feedback.textContent = '';
       const updated = draft.data.items.slice();
-      updated[index] = { question, answer: field.value };
+      updated[index] = { ...updated[index], answer: field.value };
       updateQuestionDraft(draft, { items: updated, edited: true });
     });
     copy.addEventListener('click', async () => {
@@ -1483,8 +1565,15 @@ function renderAnswerFields(draft) {
     tools.append(feedback, copy);
     draft.saveControls.push(attachAnswerSave({
       field, tools, question,
-      isSaved: (_, text) => state.savedAnswers.some(item => sameAnswer(item.answer, text)),
-      save: (prompt, text) => saveCompletedAnswer(draft.refs, prompt, text)
+      isSaved: (prompt, text) => isAnswerSaved(state.savedAnswers, { question: prompt, answer: text }),
+      save: async (prompt, text) => {
+        const { generated } = draft.data.items[index];
+        // Drafts from before this was recorded only know whether anything was edited.
+        const unreviewed = generated === undefined ? !draft.data.edited
+          : normalizedAnswer(text) === normalizedAnswer(generated);
+        await saveCompletedAnswer(draft.refs, prompt, text, unreviewed);
+        return unreviewed ? 'Saved as Gemini wrote it. Check the facts before you reuse it.' : '';
+      }
     }));
     section.append(label, tools);
     return section;
@@ -1672,7 +1761,7 @@ async function draftAnswers(refs, draft) {
       questions, job, apiKey, promptSettings, baseLetterText, resumeText, sampleLettersText,
       currentCoverLetter, currentResume, savedAnswers
     });
-    const items = answers.map((answer, index) => ({ question: questions[index], answer }));
+    const items = answers.map((answer, index) => ({ question: questions[index], answer, generated: answer }));
     const changes = { input: input.value, items, edited: false };
     const data = await withCurrentSources(snapshot, async checks => {
       const write = saveQuestionDraft(state.store, id, draft.data, changes, checks);
@@ -2158,8 +2247,12 @@ function cancelSelectedJobMetadataEdit(refs) {
 }
 
 async function clearAllData() {
-  if (!confirm('Clear all saved documents, jobs, settings, and API key from this browser?')) return;
+  const bank = state.sampleDocuments.length || state.savedAnswers.length
+    ? `\n\nThis also deletes your Experience Bank: ${describeSamples(state.sampleDocuments.length, state.savedAnswers.length)}. To keep it, cancel and choose Export backup first.`
+    : '';
+  if (!confirm(`Clear all saved documents, jobs, settings, and API key from this browser?${bank}`)) return;
   const empty = createAppState();
+  savedAnswerEdits.clear();
   await persistSessionState({
     clear: true,
     changes: {
@@ -2242,30 +2335,42 @@ async function setResumeFile(refs, file) {
   await renderSelectedPreview(refs);
 }
 
+function listSkipped(skipped) {
+  const named = skipped.slice(0, 3).map(({ fileName, reason }) => `“${fileName}” (${reason})`).join(', ');
+  return skipped.length > 3 ? `${named} and ${skipped.length - 3} more` : named;
+}
+
 async function addSampleFiles(refs, files) {
   const samples = [];
   const blobs = [];
+  const skipped = [];
+  showToast(refs, files.length === 1 ? 'Reading file…' : `Reading ${files.length} files…`, 'info', 60000);
+  const stored = await state.store.readRecords({ blobs: state.sampleDocuments.map(item => item.storageKey), json: [] });
+  const known = Object.values(stored.blobs).filter(Boolean);
   for (const file of files) {
-    if (!bankFileType(file.name)) continue;
-    let text;
     try {
-      text = await readBankText(file, file.name, loadParagraphsFromBlob);
-    } catch {
-      continue;
+      // Only files of the same size can match, so most are never read.
+      const candidates = known.filter(blob => blob.size === file.size);
+      if (candidates.length) {
+        const hash = await fingerprintBlob(file);
+        for (const blob of candidates) {
+          if (await fingerprintBlob(blob) === hash) throw new Error('already in your bank');
+        }
+      }
+      const text = await readBankText(file, file.name, loadParagraphsFromBlob);
+      const id = createJobId();
+      const storageKey = buildSampleSourceKey(id);
+      blobs.push([storageKey, file]);
+      samples.push({ id, fileName: file.name, storageKey, text });
+      known.push(file);
+    } catch (error) {
+      skipped.push({ fileName: file.name, reason: error.message });
     }
-    if (!text) continue;
-    const sampleId = createJobId();
-    const storageKey = buildSampleSourceKey(sampleId);
-    blobs.push([storageKey, file]);
-    samples.push({
-      id: sampleId,
-      fileName: file.name,
-      storageKey,
-      text
-    });
   }
+  const skippedNote = skipped.length ? `Skipped ${listSkipped(skipped)}.` : '';
   if (!samples.length) {
-    setStatusBanner(refs, 'Choose a readable DOCX, TXT or Markdown file with text.', 'error');
+    const repeats = skipped.every(item => item.reason === 'already in your bank');
+    setStatusBanner(refs, `Nothing was added. ${skippedNote}`, repeats ? 'warn' : 'error');
     return;
   }
   const sampleDocuments = [...state.sampleDocuments, ...samples];
@@ -2274,9 +2379,8 @@ async function addSampleFiles(refs, files) {
     json: samples.map(sample => [sampleTextKey(sample.storageKey), sample.text])
   });
 
-  const skippedCount = files.length - samples.length;
-  const skippedNote = skippedCount ? ` Skipped ${skippedCount} unreadable or unsupported.` : '';
-  setStatusBanner(refs, `Added ${samples.length} file${samples.length === 1 ? '' : 's'} to your Experience Bank.${skippedNote}`, skippedCount ? 'warn' : 'success');
+  protectBankStorage();
+  setStatusBanner(refs, `Added ${samples.length} file${samples.length === 1 ? '' : 's'} to your Experience Bank. ${skippedNote}`.trim(), skipped.length ? 'warn' : 'success');
   renderUi(refs);
   setMascotMood('happy', 'I’ll look here for relevant examples.');
 }
@@ -2304,14 +2408,17 @@ async function transferSamples(refs, file = null) {
     const originals = samples.map(item => ({ fileName: item.fileName, blob: blobs[item.storageKey] }));
     if (!file) {
       const backup = await exportSamples(originals, answers);
-      downloadBlob(backup, `experience-bank-${new Date().toISOString().slice(0, 10)}.json`);
+      downloadBlob(backup, `experience-bank-${new Date().toLocaleDateString('en-CA')}.json`);
       status.textContent = `Exported ${describeSamples(samples.length, answers.length)}.`;
       return;
     }
     const imported = await readSampleBackup(file, originals, answers, (blob, name) =>
       readBankText(blob, name, loadParagraphsFromBlob));
+    const unreadable = imported.unreadable.length
+      ? ` Skipped ${listSkipped(imported.unreadable)}.` : '';
     if (!imported.letters.length && !imported.answers.length) {
-      status.textContent = imported.skipped ? 'All items are already saved. Nothing changed.' : 'This backup is empty.';
+      status.textContent = unreadable ? `Nothing was added.${unreadable}`
+        : imported.skipped ? 'All items are already saved. Nothing changed.' : 'This backup is empty.';
       return;
     }
     const additions = imported.letters.map(({ fileName, text }) => {
@@ -2324,12 +2431,15 @@ async function transferSamples(refs, file = null) {
       blobs: additions.map((item, i) => [item.storageKey, imported.letters[i].blob]),
       json: additions.map(item => [sampleTextKey(item.storageKey), item.text]),
       changeAnswers: imported.answers.length
-        ? existing => [...existing, ...imported.answers.map(item => ({ ...item, id: createJobId() }))]
+        // Undated answers rank by position, so list imported ones before this browser's own.
+        ? existing => [...imported.answers.map(item => ({ ...item, id: createJobId() })), ...existing]
         : undefined
     });
+    protectBankStorage();
     renderUi(refs);
     status.textContent = `Added ${describeSamples(additions.length, imported.answers.length)}.`;
     if (imported.skipped) status.textContent += ` Skipped ${imported.skipped} duplicate${imported.skipped === 1 ? '' : 's'}.`;
+    status.textContent += unreadable;
     if (!state.store.isPersistent) status.textContent += ' Browser storage is unavailable. These items will only last until reload.';
   } catch (error) {
     status.textContent = error.name === 'ConflictError'
@@ -3146,7 +3256,10 @@ async function runDocumentMutation(refs, operation) {
     if (!await flushEditorBeforeAction(refs)) return;
     return await operation();
   } catch (error) {
-    setStatusBanner(refs, `Couldn’t save this change: ${error?.message || String(error)}`, 'error');
+    const editorNote = usesWordcraftPreview ? ' Export any open edits through the editor’s File menu first.' : '';
+    setStatusBanner(refs, error?.name === 'ConflictError'
+      ? `This change was not saved, because another tab made changes. Reload this page, then try again.${editorNote}`
+      : `Couldn’t save this change: ${error?.message || String(error)}`, 'error');
   } finally {
     pendingDocumentMutations -= 1;
     finished();
@@ -3298,6 +3411,7 @@ function wireDropZone(refs, dropZoneKey, fileInputKey, onFiles) {
 }
 
 async function init() {
+  window.addEventListener('beforeunload', warnAboutUnsavedAnswers);
   const refs = getUiRefs();
   refs.previewQuestionsBtn.disabled = true;
   const tabs = refs.previewQuestionsBtn.parentElement;

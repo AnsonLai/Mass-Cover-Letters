@@ -9,6 +9,7 @@ from playwright.sync_api import expect, sync_playwright
 
 
 ROOT = Path(__file__).resolve().parents[1]
+SAVED = {"question": "Leadership?", "answer": "I assigned shifts."}
 QUESTIONS = "Office experience?\nLeadership?"
 EDIT = "I led the onboarding workshop."
 
@@ -149,7 +150,8 @@ def run(browser):
     backup = download.value.path().read_bytes()
     payload = json.loads(backup)
     assert set(payload) == {"format", "version", "files", "answers"}
-    assert payload["answers"] == [{"question": "Leadership?", "answer": "I assigned shifts."}]
+    assert payload["answers"][0].pop("savedAt") > 0
+    assert payload["answers"] == [SAVED]
     assert len(payload["files"]) == 3
     assert base64.b64decode(payload["files"][0]["content"]) == (ROOT / "tests/fixtures/wordcraft-export-a.docx").read_bytes()
     assert b"abcdef" not in backup and b"Manage onboarding" not in backup
@@ -168,13 +170,15 @@ def run(browser):
             "name": "backup.json", "mimeType": "application/json", "buffer": content
         })
     broken = json.loads(backup)
-    broken["files"].append({"fileName": "bad.docx", "content": "!!!"})
+    broken["answers"].append({"question": "When?", "answer": "[date]"})
     import_backup(json.dumps(broken).encode())
     report = restored.locator("#sampleBackupStatus")
     expect(report).to_contain_text("Import failed")
     expect(restored.locator("#exportSamplesBtn")).to_be_disabled()
-    import_backup(backup)
-    expect(report).to_contain_text("Added 3 files and 1 saved answer.")
+    damaged = json.loads(backup)
+    damaged["files"].append({"fileName": "bad.docx", "content": "!!!"})
+    import_backup(json.dumps(damaged).encode())
+    expect(report).to_have_text("Added 3 files and 1 saved answer. Skipped “bad.docx” (it is damaged).")
     import_backup(backup)
     expect(report).to_contain_text("already saved")
     restored.reload()
@@ -187,9 +191,9 @@ def run(browser):
     expect(restored.locator(".question-tools button")).to_be_disabled()
     imported = calls.pop()
     evidence = json.loads(imported.request.post_data_json["contents"][0]["parts"][0]["text"])
-    assert evidence["savedAnswers"] == ["I assigned shifts."]
+    assert evidence["savedAnswers"] == [SAVED]
     assert "JOB_A_ORIGINAL" in evidence["sampleLetters"][0]
-    assert "Trained six colleagues." in evidence["sampleLetters"]
+    assert any(text.endswith("\nTrained six colleagues.") for text in evidence["sampleLetters"])
     assert "Reduced wait times." in evidence["sampleLetters"][2]
     answer(imported)
     expect(restored.locator(".question-results textarea")).to_have_count(2)
@@ -209,8 +213,8 @@ def run(browser):
     assert all("JOB_A_ORIGINAL" in sources[key] for key in ("currentCoverLetter", "currentResume"))
     assert all("JOB_B_ORIGINAL" in sources[key] for key in ("coverLetter", "resume"))
     assert "JOB_A_ORIGINAL" in sources["sampleLetters"][0]
-    assert sources["savedAnswers"] == ["I assigned shifts."]
-    assert EDIT not in sources["savedAnswers"]
+    assert sources["savedAnswers"] == [SAVED]
+    assert EDIT not in str(sources["savedAnswers"])
     request.fulfill(status=400, json={"error": {"message": "mock error"}})
     expect(status).to_contain_text("400")
 
@@ -282,7 +286,7 @@ def run(browser):
     for _ in range(2):
         route = calls.pop()
         text = route.request.post_data_json["contents"][0]["parts"][0]["text"]
-        assert "I assigned shifts." in text and "Leadership?" not in text
+        assert "Question (context only): Leadership?\nAnswer: I assigned shifts." in text
         route.fulfill(json={"candidates": [{"content": {"parts": [{"text": json.dumps({
             "recommendation": "Mock output", "operations": []
         })}]}}]})
@@ -294,10 +298,12 @@ def run(browser):
     start()
     request = calls.pop()
     sources = json.loads(request.request.post_data_json["contents"][0]["parts"][0]["text"])
-    assert sources["savedAnswers"] == ["I assigned shifts."] and sources["sampleLetters"] == []
+    assert sources["savedAnswers"] == [SAVED] and sources["sampleLetters"] == []
     answer(request, "I assigned shifts.")
-    expect(page.locator(".answer-save-button").first).to_be_disabled()
-    page.click("#savedAnswersPanel button")
+    # The short reply is saved for Leadership only, so it can also be saved for the other question.
+    expect(page.locator(".answer-save-button").first).to_be_enabled()
+    expect(page.locator(".answer-save-button").last).to_be_disabled()
+    page.get_by_role("button", name="Remove saved answer for Leadership?").click()
     expect(page.locator("#savedAnswersPanel")).to_be_hidden()
     expect(page.locator(".answer-save-button").first).to_be_enabled()
     page.reload()

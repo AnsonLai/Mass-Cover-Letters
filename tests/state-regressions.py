@@ -331,7 +331,7 @@ def test_saving_answer_keeps_other_draft(app):
     submit.click()
     page.wait_for_function("window.__requests.length === 1")
     page.click("#savedAnswersPanel summary")
-    page.locator("#savedAnswersPanel li button").first.click()
+    page.get_by_role("button", name="Remove saved answer").first.click()
     expect(page.locator("#savedAnswersPanel summary")).to_have_text("Saved answers (1)")
     app.answer("Based on a removed answer.")
     expect(page.locator(".questions-form [role=status]").first).to_contain_text("changed")
@@ -339,6 +339,222 @@ def test_saving_answer_keeps_other_draft(app):
 
 
 test_saving_answer_keeps_other_draft.options = {"second": "done"}
+
+
+def test_corrected_answer_is_sent(app):
+    """Both versions stay listed, and Gemini gets only the correction with its question."""
+    app.open()
+    app.questions()
+    page = app.page
+    page.evaluate("""() => {
+      window.__bodies = [];
+      window.__persist = 0;
+      navigator.storage.persist = async () => { window.__persist += 1; return true; };
+      const send = window.fetch;
+      window.fetch = (url, options) => {
+        if (options?.body) window.__bodies.push(options.body);
+        return send(url, options);
+      };
+    }""")
+    original = ("I inherited a slow monthly backlog, interviewed five colleagues and built a shared intake form. "
+                "The team cut processing delays by twenty percent that quarter and kept the process afterwards.")
+    corrected = original.replace("twenty", "twelve")
+    field = page.locator(".question-results textarea")
+    save = page.locator(".answer-save-button")
+    page.fill(DRAFT, "Describe an improvement.")
+    page.click(".questions-form [type=submit]")
+    app.answer(original)
+    expect(field).to_have_value(original)
+    save.click()
+    expect(save).to_have_text("✓ Saved")
+    field.fill(corrected)
+    save.click()
+    expect(page.locator("#savedAnswersPanel summary")).to_have_text("Saved answers (2)")
+    page.fill(DRAFT, "Describe process work.")
+    page.click(".questions-form [type=submit]")
+    page.wait_for_function("window.__requests.length === 1")
+    body = json.loads(page.evaluate("window.__bodies.at(-1)"))
+    sources = json.loads(body["contents"][0]["parts"][0]["text"])
+    assert sources["savedAnswers"] == [{"question": "Describe an improvement.", "answer": corrected}]
+    assert page.evaluate("window.__persist") == 1
+    app.answer("Done.")
+
+
+def save_to_bank(app, question, text):
+    app.page.fill(DRAFT, question)
+    app.page.click(".questions-form [type=submit]")
+    app.answer(text)
+    expect(app.page.locator(".question-results textarea")).to_have_value(text)
+    app.page.click(".answer-save-button")
+    expect(app.page.locator(".answer-save-button")).to_have_text("✓ Saved")
+
+
+def test_saved_answer_edits(app):
+    """An unedited AI draft is flagged, and the bank entry can be corrected in place."""
+    app.open()
+    app.questions()
+    page = app.page
+    save_to_bank(app, "Leadership?", "I led a team of nine.")
+    expect(page.locator(".answer-save-status")).to_contain_text("Check the facts")
+    page.click("#savedAnswersPanel summary")
+    row = page.locator("#savedAnswersPanel li")
+    expect(row).to_contain_text("Saved as Gemini wrote it")
+    row.get_by_role("button", name="Edit").click()
+    field = row.locator("textarea")
+    expect(field).to_be_focused()
+    save = row.get_by_role("button", name="Save changes")
+    field.fill("I led [number] people.")
+    expect(save).to_be_disabled()
+    field.fill("I led a team of six.")
+    # Adding a file redraws the panel. The edit must stay.
+    page.set_input_files("#sampleFilesInput", {"name": "x.txt", "mimeType": "text/plain", "buffer": b"Notes."})
+    expect(page.locator("#samplesFileMeta")).to_have_text("1 file uploaded.")
+    expect(field).to_have_value("I led a team of six.")
+    app.fail_next_save("samples:saved-answers")
+    save.click()
+    expect(page.locator("#toastHost")).to_contain_text("Could not save your changes")
+    expect(field).to_have_value("I led a team of six.")
+    save.click()
+    expect(row.locator("p").first).to_have_text("I led a team of six.")
+    expect(row).not_to_contain_text("Saved as Gemini wrote it")
+    app.open()
+    page.click("#savedAnswersPanel summary")
+    expect(row).to_have_count(1)
+    expect(row).to_contain_text("I led a team of six.")
+    # Saving without changes closes the editor.
+    row.get_by_role("button", name="Edit").click()
+    save.click()
+    expect(field).to_have_count(0)
+
+
+def test_checked_answer_and_older_versions(app):
+    """Marking as checked clears the flag, and the replaced version is labelled."""
+    app.open()
+    app.questions()
+    page = app.page
+    original = "I rebuilt the intake process with five colleagues and cut the waiting time for new clients by twenty percent."
+    save_to_bank(app, "Improvement?", original)
+    page.click("#savedAnswersPanel summary")
+    rows = page.locator("#savedAnswersPanel li")
+    # Opening and saving without an edit does not confirm the facts.
+    rows.get_by_role("button", name="Edit").click()
+    rows.get_by_role("button", name="Save changes").click()
+    expect(rows).to_contain_text("Saved as Gemini wrote it")
+    rows.get_by_role("button", name="Mark").click()
+    expect(rows).not_to_contain_text("Saved as Gemini wrote it")
+    field = page.locator(".question-results textarea")
+    save = page.locator(".answer-save-button")
+    field.fill(original.replace("twenty", "twelve"))
+    save.click()
+    expect(rows).to_have_count(2)
+    expect(rows.first).to_contain_text("Older version")
+    expect(rows.last).not_to_contain_text("Older version")
+    field.fill(original)
+    expect(save).to_have_text("Save to Experience Bank")
+    save.click()
+    expect(save).to_have_text("✓ Saved")
+    expect(rows).to_have_count(2)
+    expect(rows.last).to_contain_text("Older version")
+
+
+def test_bank_uploads_explain_skips(app):
+    """Repeats are skipped, old encodings are read, PDFs are read, and failures are named."""
+    library = """export const GlobalWorkerOptions = {};
+      export const getDocument = ({data}) => ({
+        destroy: async () => {},
+        promise: Promise.resolve({numPages: 1, getPage: async () => ({getTextContent: async () => ({
+          items: data.length > 8 ? [{str: 'Coached interns.', hasEOL: true, height: 10, transform: [1,0,0,1,0,9]}] : []
+        })})})
+      });"""
+    loads = []
+
+    def serve(route):
+        loads.append(route.request.url)
+        # The first load fails, as if offline.
+        if len(loads) == 1:
+            return route.abort()
+        route.fulfill(body=library, content_type="text/javascript", headers={"Access-Control-Allow-Origin": "*"})
+
+    app.context.route("**/pdf.min.mjs", serve)
+    app.open()
+    page = app.page
+    banner = page.locator("#statusBanner")
+    meta = page.locator("#samplesFileMeta")
+
+    def add(*files):
+        page.set_input_files("#sampleFilesInput", [
+            {"name": name, "mimeType": "application/octet-stream", "buffer": body} for name, body in files])
+
+    add(("notes.txt", b"I\x92ve led teams."), ("copy.txt", b"I\x92ve led teams."), ("photo.png", b"x"))
+    expect(banner).to_contain_text("Added 1 file")
+    expect(banner).to_contain_text("“copy.txt” (already in your bank), “photo.png” (it is not a DOCX, PDF, TXT or Markdown file)")
+    assert not loads
+    key = page.evaluate(READ, "session:state")["sampleDocuments"][0]["storageKey"]
+    assert page.evaluate(READ, key + ":text") == "I’ve led teams."
+    add(("notes.txt", b"I\x92ve led teams."))
+    expect(banner).to_contain_text("Nothing was added")
+    expect(meta).to_have_text("1 file uploaded.")
+    add(("notes.txt", b"I\x92ve led crews."))
+    expect(meta).to_have_text("2 files uploaded.")
+    add(("review.pdf", b"%PDF-long-enough"))
+    expect(banner).to_contain_text("“review.pdf” (the PDF reader could not load, so check your connection or update your browser)")
+    # The next file loads the reader again.
+    add(("scan.pdf", b"%PDF"), ("review.pdf", b"%PDF-long-enough"))
+    expect(banner).to_contain_text("Added 1 file")
+    expect(banner).to_contain_text("“scan.pdf” (it has no readable text and may be a scan)")
+    expect(meta).to_have_text("3 files uploaded.")
+
+
+def test_bank_messages_are_readable(app):
+    """Skip reasons fit on a phone, a stale tab gets useful advice, and leaving warns about edits."""
+    app.open()
+    app.questions()
+    page = app.page
+    page.set_viewport_size({"width": 375, "height": 800})
+    toast = page.locator("#toastHost")
+    page.set_input_files("#sampleFilesInput", [
+        {"name": f"my-resume-from-{year}-final.docx", "mimeType": "", "buffer": b"not a zip"} for year in (2023, 2024)])
+    expect(toast).to_contain_text("2024-final.docx” (the Word file could not be opened)")
+    box = toast.evaluate("""el => { const r = el.getBoundingClientRect();
+      return {clipped: el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1, left: r.left, right: r.right}; }""")
+    assert not box["clipped"] and box["left"] >= 0 and box["right"] <= 375, box
+    page.wait_for_timeout(5600)
+    expect(toast).to_have_class("toast-host visible")
+    page.set_viewport_size({"width": 1500, "height": 960})
+
+    save_to_bank(app, "Leadership?", "I led a team of nine.")
+    page.click("#savedAnswersPanel summary")
+    row = page.locator("#savedAnswersPanel li")
+    row.get_by_role("button", name="Edit").click()
+    page.reload()
+    app.wait_ready()
+    assert not app.dialogs
+    page.click("#savedAnswersPanel summary")
+    row.get_by_role("button", name="Edit").click()
+    row.locator("textarea").fill("I led a team of six.")
+    page.reload()
+    app.wait_ready()
+    assert len(app.dialogs) == 1
+
+    other = app.context.new_page()
+    other.goto(app.url)
+    expect(other.locator("#importSamplesBtn")).to_be_enabled()
+    other.set_input_files("#sampleFilesInput", {"name": "other.txt", "mimeType": "text/plain", "buffer": b"Other."})
+    expect(other.locator("#samplesFileMeta")).to_have_text("1 file uploaded.")
+    page.set_input_files("#sampleFilesInput", {"name": "mine.txt", "mimeType": "text/plain", "buffer": b"Mine."})
+    expect(toast).to_have_text("This change was not saved, because another tab made changes. Reload this page, then try again.")
+
+
+def test_clear_all_names_the_bank(app):
+    """The warning says what the bank holds and how to keep it."""
+    app.open()
+    app.page.evaluate("document.querySelector('#clearAllDataBtn').click()")
+    expect(app.page.locator("#samplesFileMeta")).to_have_text("No files uploaded.")
+    assert "Experience Bank: 1 file and 0 saved answers" in app.dialogs[0]
+    assert "Export backup" in app.dialogs[0]
+
+
+test_clear_all_names_the_bank.options = {"samples": True}
 
 
 def test_bank_files_keep_pending_draft(app):

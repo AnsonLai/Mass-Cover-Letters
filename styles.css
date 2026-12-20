@@ -321,7 +321,8 @@ body {
   opacity: 0;
   pointer-events: none;
   z-index: 80;
-  max-width: min(88vw, 860px);
+  width: max-content;
+  max-width: min(88vw, 640px);
   padding: 11px 16px;
   border-radius: 13px;
   background: var(--panel);
@@ -331,10 +332,8 @@ body {
   box-shadow: var(--shadow);
   font-size: 0.86rem;
   font-weight: 600;
-  line-height: 1.3;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
   transition: opacity 0.2s ease, transform 0.2s ease;
 }
 
@@ -2676,6 +2675,10 @@ body:has(#questionsPanel:not([hidden])) .toast-host {
 #experienceBank ul { list-style: none; padding: 0; max-height: 36vh; overflow-y: auto; }
 #experienceBank li { border-top: 1px solid var(--line); padding: 12px 0; }
 #savedAnswersPanel p { line-height: 1.5; white-space: pre-wrap; }
+#savedAnswersPanel textarea { width: 100%; margin: 8px 0; line-height: 1.5; resize: vertical; }
+#savedAnswersPanel .saved-answer-note { font-size: .8rem; color: var(--brand-strong); }
+.saved-answer-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.saved-answer-actions button { width: auto; }
 .question-results .answer-jump { font-size: .8rem; box-shadow: none; }
 .question-results .answer-jump:hover:not(:disabled) { background: var(--prompt-bg); text-decoration: underline; }
 @container (max-width: 680px) {

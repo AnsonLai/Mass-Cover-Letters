@@ -1,5 +1,5 @@
 import { fingerprintBlob } from './wordcraft-drafts.js?v=2026-12-11-atomic';
-import { normalizedAnswer, bankFileType, hasUnfinishedPrompt } from './experience-bank.js?v=state-fixes';
+import { answerKey, bankFileType, hasUnfinishedPrompt } from './experience-bank.js?v=bank-fixes';
 
 const FORMAT = 'application-station.samples';
 const VERSION = 2;
@@ -17,13 +17,13 @@ async function encodeDocument(blob) {
 export async function exportSamples(letters, answers) {
   const documents = [];
   for (const { fileName, blob } of letters) {
-    if (!blob?.size) throw new Error('An Experience Bank file is missing. Reload before exporting.');
+    if (!blob?.size) throw new Error(`“${fileName}” is missing. Reload, or remove it from your Experience Bank, then export again.`);
     documents.push({ fileName, content: await encodeDocument(blob) });
   }
   // Explicitly allow only portable fields, never session settings or storage IDs.
   return new Blob([JSON.stringify({
     format: FORMAT, version: VERSION, files: documents,
-    answers: answers.map(({ question, answer }) => ({ question, answer }))
+    answers: answers.map(({ question, answer, savedAt, unreviewed }) => ({ question, answer, savedAt, unreviewed }))
   })], { type: 'application/json' });
 }
 
@@ -43,6 +43,7 @@ export async function readSampleBackup(file, existingLetters, existingAnswers, e
   if (![1, VERSION].includes(data.version)) throw new Error('This backup version is not supported.');
   const letters = [];
   const answers = [];
+  const unreadable = [];
   const hashes = new Set();
   if (files.length) {
     for (const { blob } of existingLetters) hashes.add(await fingerprintBlob(blob));
@@ -53,28 +54,37 @@ export async function readSampleBackup(file, existingLetters, existingAnswers, e
     if (!type || !nonempty(content)) {
       throw new Error('The backup contains an invalid Experience Bank file.');
     }
+    let reason = 'it is damaged';
     try {
       const bytes = Uint8Array.from(atob(content), char => char.charCodeAt(0));
       const blob = new Blob([bytes], { type });
       const hash = await fingerprintBlob(blob);
       if (hashes.has(hash)) continue;
-      const text = await extractText(blob, record.fileName);
+      const text = await extractText(blob, record.fileName).catch(error => {
+        reason = error.message;
+        throw error;
+      });
       letters.push({ fileName: record.fileName, blob, text });
       hashes.add(hash);
     } catch {
-      throw new Error('An Experience Bank file could not be read. Check your backup and try again.');
+      // One damaged file should not hold back the rest of the backup.
+      unreadable.push({ fileName: record.fileName, reason });
     }
   }
-  const seen = new Set(existingAnswers.map(item => normalizedAnswer(item.answer)));
+  const seen = new Set(existingAnswers.map(answerKey));
   for (const record of data.answers) {
     if (!nonempty(record?.question) || !nonempty(record.answer) || hasUnfinishedPrompt(record.answer)) {
       throw new Error('The backup contains an invalid or unfinished answer.');
     }
-    const key = normalizedAnswer(record.answer);
+    const key = answerKey(record);
     if (seen.has(key)) continue;
     seen.add(key);
-    answers.push({ question: record.question, answer: record.answer });
+    const entry = { question: record.question, answer: record.answer };
+    // A clock set ahead on another computer must not outrank later edits here.
+    if (record.savedAt > 0) entry.savedAt = Math.min(record.savedAt, Date.now());
+    if (record.unreviewed === true) entry.unreviewed = true;
+    answers.push(entry);
   }
-  const skipped = files.length + data.answers.length - letters.length - answers.length;
-  return { letters, answers, skipped };
+  const skipped = files.length + data.answers.length - letters.length - answers.length - unreadable.length;
+  return { letters, answers, skipped, unreadable };
 }
