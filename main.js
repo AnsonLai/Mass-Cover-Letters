@@ -1877,13 +1877,13 @@ function renderUi(refs) {
   }
   if (state.previewType === 'questions') renderQuestionForm(refs, selectedJob);
 
-  refs.baseFileMeta.textContent = state.baseDocument.fileName
+  renderFileChip(refs.baseFileMeta, state.baseDocument.fileName
     ? `Base: ${state.baseDocument.fileName}${state.baseDocument.unreadable ? UNREADABLE_NOTE : ''}`
-    : 'No base letter uploaded.';
+    : 'No base letter uploaded.', Boolean(state.baseDocument.fileName));
 
-  refs.resumeFileMeta.textContent = state.resumeDocument.fileName
+  renderFileChip(refs.resumeFileMeta, state.resumeDocument.fileName
     ? `Resume: ${state.resumeDocument.fileName}${state.resumeDocument.unreadable ? UNREADABLE_NOTE : ''}`
-    : 'No resume uploaded.';
+    : 'No resume uploaded.', Boolean(state.resumeDocument.fileName));
 
   renderBankFiles(refs);
 
@@ -2533,6 +2533,21 @@ async function transferSamples(refs, file = null) {
     status.removeAttribute('aria-busy');
     refreshControls(refs);
   }
+}
+
+// Long file names are cut off with an ellipsis; the full text shows on hover.
+function renderFileChip(element, text, hasFile) {
+  if (!hasFile) {
+    element.textContent = text;
+    element.removeAttribute('title');
+    return;
+  }
+  if (element.title === text && element.firstElementChild) return;
+  const label = document.createElement('span');
+  label.className = 'meta-line-text';
+  label.textContent = text;
+  element.replaceChildren(label);
+  element.title = text;
 }
 
 function renderBankFiles(refs) {

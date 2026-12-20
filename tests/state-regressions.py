@@ -301,6 +301,31 @@ def test_engine_failure_keeps_documents(app):
 test_engine_failure_keeps_documents.options = {"legacy": True}
 
 
+def test_long_file_name_is_cut_off(app):
+    """A long file name is cut off in its chip, with the full name on hover."""
+    app.open()
+    page = app.page
+    width = page.locator("#sidebar").evaluate("el => el.getBoundingClientRect().width")
+    name = "Gwen Stacy - Cover Letter - Alchemax (RA Quant Research Associate, Summer Programme 2027).docx"
+    data = (suite.ROOT / "tests/fixtures/wordcraft-export-b.docx").read_bytes()
+    page.set_input_files("#resumeFileInput", {"name": name, "mimeType": "application/octet-stream", "buffer": data})
+    chip = page.locator("#resumeFileMeta")
+    expect(chip).to_have_text(f"Resume: {name}")
+    expect(chip).to_have_attribute("title", f"Resume: {name}")
+    sizes = page.evaluate("""() => {
+      const sidebar = document.querySelector('#sidebar');
+      const card = document.querySelector('#sourcePanel');
+      const label = document.querySelector('#resumeFileMeta .meta-line-text');
+      return {sidebar: sidebar.getBoundingClientRect().width, scroll: sidebar.scrollWidth,
+        client: sidebar.clientWidth, card: card.getBoundingClientRect().right,
+        edge: sidebar.getBoundingClientRect().right, cut: label.scrollWidth > label.clientWidth};
+    }""")
+    assert sizes["sidebar"] == width, sizes
+    assert sizes["scroll"] <= sizes["client"], sizes
+    assert sizes["card"] <= sizes["edge"], sizes
+    assert sizes["cut"], sizes
+
+
 def test_saving_answer_keeps_other_draft(app):
     """Saving to the bank keeps a pending draft. Removing a saved answer rejects it."""
     app.open()

@@ -1617,6 +1617,7 @@ button:disabled {
   padding: 16px;
   overflow: auto;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
   align-content: start;
 }
@@ -1832,6 +1833,13 @@ body.is-resizing * {
   text-overflow: ellipsis;
   white-space: nowrap;
   animation: chip-pop 0.45s var(--ease-spring) both;
+}
+
+.meta-line-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .meta-line.has-file::before {
