@@ -1,5 +1,5 @@
 import { fingerprintBlob } from './wordcraft-drafts.js?v=2026-12-11-atomic';
-import { answerKey, bankFileType, hasUnfinishedPrompt } from './experience-bank.js?v=bank-fixes';
+import { answerKey, bankFileType, hasUnfinishedPrompt } from './experience-bank.js?v=audit-3';
 
 const FORMAT = 'application-station.samples';
 const VERSION = 2;

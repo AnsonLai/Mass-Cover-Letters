@@ -347,6 +347,33 @@ test('an outside File Open document cannot be saved under the prior application 
   assert.deepEqual(writes, []);
 });
 
+test('the application document can be put back after another file was opened', async () => {
+  const baseStore = await createDocumentStore();
+  const { store, writes } = watchStore(baseStore);
+  const mock = mockBridge();
+  const session = createWordcraftSession({ bridge: mock.bridge, store });
+  assert.equal(await session.restore(), true);
+  await session.open(binding('job:cover', 'source'));
+  assert.equal(await session.restore(), true);
+  assert.equal(mock.loads.length, 1);
+
+  mock.setState({ ...mock.getState(), revision: 2, dirty: true });
+  await session.flush({ settle: true });
+  mock.setState({ revision: 9, documentId: 'user-opened-file', dirty: true });
+  assert.equal(await session.restore(), false);
+  assert.equal(mock.loads.length, 1);
+  assert.equal(await session.restore({ discard: true }), true);
+  assert.equal(mock.loads[1].text, 'edit-document-1-2');
+  assert.equal(session.getActiveBinding().documentId, mock.getState().documentId);
+  assert.equal(writes.length, 1);
+
+  // Nothing of ours is open, so a clean file does not block other actions and keeps the binding.
+  mock.setState({ revision: 1, documentId: 'another-file', dirty: false });
+  await session.flush({ settle: true });
+  assert.equal(session.getActiveBinding().key, 'job:cover');
+  assert.equal(writes.length, 1);
+});
+
 test('a clean user-saved foreign document can be replaced by a selected preview', async () => {
   const store = await createDocumentStore();
   const mock = mockBridge();

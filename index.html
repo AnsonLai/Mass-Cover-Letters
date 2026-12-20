@@ -63,13 +63,13 @@
       }
     }
   </script>
+  <!-- Files from other sites must never hold up the page. One that stalls would stop the app from starting. -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link
     href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Fraunces:ital,opsz,wght@0,9..144,400..700;1,9..144,400..700&display=swap"
-    rel="stylesheet" />
-  <link href="https://cdn.jsdelivr.net/npm/docx-preview@0.3.6/dist/docx-preview.css" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=bank-fixes" />
+    rel="stylesheet" media="print" onload="this.media='all'" />
+  <link rel="stylesheet" href="./styles.css?v=audit-3" />
 </head>
 
 <body>
@@ -402,7 +402,7 @@
           <input id="documentEditingToggle" type="checkbox" aria-describedby="documentEditingHelp" />
           <span>Enable document editing (beta)</span>
         </label>
-        <p id="documentEditingHelp" class="settings-helper">Use the lightweight preview by default. Turn this on for typing and formatting in your documents. Downloads the editor (about 39 MB) when you open a document; your browser may cache it for next time. Turning it off keeps your saved edits in previews and exports.</p>
+        <p id="documentEditingHelp" class="settings-helper">Use the lightweight preview by default. Turn this on for typing and formatting in your documents. Downloads the editor (about 28 MB) when you open a document; your browser may cache it for next time. Turning it off keeps your saved edits in previews and exports.</p>
       </div>
 
       <details class="settings-section settings-prompt-guidance">
@@ -425,10 +425,9 @@
 
       <label class="field-label"></label>
       <div class="settings-support-wrap">
-        <script type="text/javascript" src="https://cdnjs.buymeacoffee.com/1.0.0/button.prod.min.js"
-          data-name="bmc-button" data-slug="ansonlai" data-color="#FFDD00" data-emoji="" data-font="Poppins"
-          data-text="Buy me a coffee" data-outline-color="#000000" data-font-color="#000000"
-          data-coffee-color="#ffffff"></script>
+        <a class="support-link" href="https://buymeacoffee.com/ansonlai" target="_blank" rel="noopener">
+          <span aria-hidden="true">☕</span> Buy me a coffee
+        </a>
       </div>
     </section>
   </div>
@@ -481,9 +480,9 @@
     <div id="mascotAvatar" class="as-mascot" data-mood="happy" aria-hidden="true"></div>
   </div>
 
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+  <script async src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
   <script src="./mascot.js?v=2026-07-12-1"></script>
-  <script type="module" src="./main.js?v=bank-fixes"></script>
+  <script type="module" src="./main.js?v=audit-3"></script>
 </body>
 
 </html>

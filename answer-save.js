@@ -1,4 +1,4 @@
-import { hasUnfinishedPrompt } from './experience-bank.js?v=bank-fixes';
+import { hasUnfinishedPrompt } from './experience-bank.js?v=audit-3';
 
 export function attachAnswerSave({ field, tools, question, save, isSaved }) {
   const button = document.createElement('button');

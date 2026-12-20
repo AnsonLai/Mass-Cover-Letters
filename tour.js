@@ -226,6 +226,8 @@ export function startGuidedTour({ refs, onDone } = {}) {
     if (event.key === 'Escape') {
       event.preventDefault();
       finish('skipped');
+    } else if (event.key === 'Enter' && document.activeElement?.closest('[data-tour-action]')) {
+      // The focused button handles its own Enter.
     } else if (event.key === 'ArrowRight' || event.key === 'Enter') {
       event.preventDefault();
       if (index === steps.length - 1) finish('completed');

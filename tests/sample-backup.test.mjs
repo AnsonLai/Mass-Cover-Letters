@@ -112,3 +112,13 @@ test('only a complete bracketed prompt counts as unfinished', () => {
   for (const value of ['[Which team?]', 'I led [number] people.']) assert.equal(hasUnfinishedPrompt(value), true);
   for (const value of ['0] to 10', 'range [0', 'array[]', 'Done.']) assert.equal(hasUnfinishedPrompt(value), false);
 });
+
+test('a PDF reader that stops responding is given up on', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const stalled = { promise: new Promise(() => {}), destroy: () => new Promise(() => {}) };
+  const reading = readPdfText(new Blob(['%PDF']), async () => ({ getDocument: () => stalled }));
+  const failure = assert.rejects(reading, /stopped responding/);
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(30000);
+  await failure;
+});

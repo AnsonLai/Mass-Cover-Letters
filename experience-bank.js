@@ -1,5 +1,5 @@
-import { createDuplicateFilter, createLocalIndex, isShortText } from './local-retrieval.js?v=bank-fixes';
-import { readPdfText } from './pdf-reader.js?v=bank-fixes';
+import { createDuplicateFilter, createLocalIndex, isShortText } from './local-retrieval.js?v=audit-3';
+import { readPdfText } from './pdf-reader.js?v=audit-3';
 
 export const SAVED_ANSWERS_KEY = 'samples:saved-answers';
 export const sampleTextKey = storageKey => `${storageKey}:text`;
