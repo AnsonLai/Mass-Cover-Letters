@@ -2,7 +2,7 @@
 
 Audited at commit `83d3854` on 2026-12-19. This follows the [original audit](frontend-state-audit.md) and [fix plan](frontend-state-fix-plan.md). It covers the two new features in depth and rechecks the older machines they touch.
 
-**Status:** findings 1–10 are fixed. Two of the smaller issues are still open. The findings, tables and line links below describe the audited commit, before the fixes. See [Fixes completed](#fixes-completed).
+**Status:** all ten findings and the smaller issues are fixed. The findings, tables and line links below describe the audited commit, before the fixes. See [Fixes completed](#fixes-completed).
 
 **How findings were checked.** "Reproduced" means it happened in headless Chrome with synthetic documents, mocked Gemini and an isolated profile. "By reading" means the code path is clear but was not run. At this commit, 109 Node tests, the standalone runner, `tests/application-questions.py` and `tests/phase-three-storage.py` all pass, so none of these findings is caught by a test. The reproductions used the standard preview, not WordCraft.
 
@@ -148,12 +148,15 @@ Saving rejects any `[` or `]` ([answer-save.js:15](answer-save.js#L15)), while h
 | 7 | Saving an answer no longer rejects a pending draft. Removing a saved answer still does, because the draft may rely on it. The final check and save run in the session queue, so another save in the same tab cannot fall between them. | `test_saving_answer_keeps_other_draft` |
 | 8 | Finishing the question steps no longer dismisses the cover letter checklist. | `test_question_steps_keep_letter_checklist` |
 | 9 | Add Job, Remove and Clear Applications build the new list inside the session queue. | `test_add_and_remove_together` |
+| 11 | Retry during a run or document change explains why it cannot start, and leaves the selection alone. | `test_retry_during_run_explains` |
+| 11 | If storage rejects new answers, they are shown as an unsaved draft, saved once more, and kept through a reload. | `test_answers_shown_when_storage_fails` |
+| 7, 11 | Adding an Experience Bank file no longer rejects a pending draft, even if the answer arrives mid-upload. The draft waits for an open document change, then checks what changed. Removing a file still rejects it. | `test_bank_files_keep_pending_draft` |
 | 10 | Highlighting, saving and backup import share one matched-pair pattern. | `test_lone_bracket_can_be_saved`, `tests/sample-backup.test.mjs` |
 
 The change for 3 also fixes the last item under "Smaller issues". The change for 7 removes the false "changed in another tab" error for writes made in the same tab. Each new test for a finding failed on the code before its fix. There is still no Cancel button, so a fully stalled request takes about four and a half minutes to give up.
 
-## Still open
+## Behaviour kept on purpose
 
-- Retry on a failed job during a batch changes the selection, then does nothing and shows no message.
-- If storage rejects newly drafted answers, they are lost and never shown.
-- Adding or removing an Experience Bank file still rejects a pending answer draft. The decision on 7 covered saved answers only.
+- Redo All, and Generate on a finished job, replace edits without a confirmation.
+- Removing a saved answer or Experience Bank file rejects answers being drafted from it.
+- A conflict with another tab still rejects new answers, because their sources may have changed.

@@ -7,7 +7,6 @@ Pass test names or an entry page to run only those.
 """
 
 from functools import partial
-from http.server import ThreadingHTTPServer
 import importlib.util
 import json
 from pathlib import Path
@@ -342,6 +341,91 @@ def test_saving_answer_keeps_other_draft(app):
 test_saving_answer_keeps_other_draft.options = {"second": "done"}
 
 
+def test_bank_files_keep_pending_draft(app):
+    """Adding a file keeps a pending draft, even mid-upload. Removing a used file rejects it."""
+    app.open()
+    app.questions()
+    page = app.page
+    submit = page.locator(".questions-form [type=submit]")
+    status = page.locator(".questions-form [role=status]").first
+    answers = page.locator(".question-results textarea")
+    page.fill(DRAFT, "Training?")
+    submit.click()
+    page.wait_for_function("window.__requests.length === 1")
+    page.evaluate("""() => {
+      const read = Blob.prototype.arrayBuffer;
+      Blob.prototype.arrayBuffer = function() {
+        if (this.name !== 'late.txt') return read.call(this);
+        return new Promise(resolve => { window.__release = () => resolve(read.call(this)); });
+      };
+    }""")
+    page.set_input_files("#sampleFilesInput", {"name": "late.txt", "mimeType": "text/plain", "buffer": b"Wrote guides."})
+    page.wait_for_function("() => Boolean(window.__release)")
+    app.answer("I trained six people.")
+    page.wait_for_timeout(300)
+    expect(status).to_have_text("Drafting answers…")
+    page.evaluate("window.__release()")
+    expect(answers).to_have_value("I trained six people.")
+    expect(page.locator("#samplesFileMeta")).to_have_text("2 files uploaded.")
+    expect(submit).to_be_enabled()
+
+    submit.click()
+    page.wait_for_function("window.__requests.length === 1")
+    page.click("#bankFiles summary")
+    page.get_by_role("button", name="Remove bank.txt").click()
+    expect(page.locator("#samplesFileMeta")).to_have_text("1 file uploaded.")
+    app.answer("Based on a removed file.")
+    expect(status).to_contain_text("changed")
+    expect(answers).to_have_value("I trained six people.")
+    expect(submit).to_be_enabled()
+
+
+test_bank_files_keep_pending_draft.options = {"samples": True}
+
+
+def test_answers_shown_when_storage_fails(app):
+    """Drafted answers appear and survive a reload even when storage rejects them."""
+    app.open()
+    app.questions()
+    page = app.page
+    answers = page.locator(".question-results textarea")
+    page.fill(DRAFT, "Why?")
+    expect(page.locator(NOTICE)).to_have_text("Draft saved in this browser.")
+    page.evaluate("""() => Object.defineProperty(window, '__failure', {
+      configurable: true, get: () => ({key: 'questions:job:a', operation: 'put'}), set() {}
+    })""")
+    page.click(".questions-form [type=submit]")
+    app.answer("A paid answer.")
+    expect(answers).to_have_value("A paid answer.")
+    expect(page.locator(NOTICE)).to_contain_text("Could not save this draft")
+    expect(page.locator(".questions-form [type=submit]")).to_be_enabled()
+    assert not page.evaluate(READ, "questions:job:a").get("items")
+    app.open()
+    expect(answers).to_have_value("A paid answer.")
+    expect(page.locator("#questionsPanel > section")).to_have_count(0)
+    assert page.evaluate(READ, "questions:job:a")["items"][0]["answer"] == "A paid answer."
+
+
+def test_retry_during_run_explains(app):
+    """Retry during a run says why it cannot start and leaves the selection alone."""
+    app.open()
+    page = app.page
+    page.click("#runSelectedBtn")
+    page.wait_for_function("window.__requests.length === 2")
+    page.click(".job-item-retry")
+    expect(page.locator("#toastHost")).to_have_text("Wait for generation to finish, then retry.")
+    expect(page.locator("#statusBanner")).to_be_visible()
+    expect(page.locator("#selectedJobTitle")).to_contain_text("Example")
+    app.respond(suite.RESPONSE)
+    expect(page.locator("#runSelectedBtn")).to_be_enabled()
+    page.click(".job-item-retry")
+    page.wait_for_function("window.__requests.length === 2")
+    expect(page.locator("#selectedJobTitle")).to_contain_text("Second")
+
+
+test_retry_during_run_explains.options = {"second": "failed"}
+
+
 def test_lone_bracket_can_be_saved(app):
     """Only a highlighted prompt blocks saving."""
     app.open()
@@ -405,7 +489,7 @@ def main():
     entries = [entry for entry in ENTRIES if entry in sys.argv] or ENTRIES
     chosen = [name for name in sys.argv[1:] if name not in ENTRIES]
     failures = 0
-    server = ThreadingHTTPServer(("127.0.0.1", 0), partial(suite.Handler, directory=suite.ROOT))
+    server = suite.Server(("127.0.0.1", 0), partial(suite.Handler, directory=suite.ROOT))
     Thread(target=server.serve_forever, daemon=True).start()
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel="chrome")

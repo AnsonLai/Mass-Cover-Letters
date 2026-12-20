@@ -104,8 +104,13 @@ class Handler(SimpleHTTPRequestHandler):
         pass
 
 
+class Server(ThreadingHTTPServer):
+    # The default queue of 5 can refuse some of the modules a page requests at once.
+    request_queue_size = 128
+
+
 def run():
-    server = ThreadingHTTPServer(("127.0.0.1", 0), partial(Handler, directory=ROOT))
+    server = Server(("127.0.0.1", 0), partial(Handler, directory=ROOT))
     Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
     zip_path = next(path for path in [

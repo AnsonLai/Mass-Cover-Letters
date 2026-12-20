@@ -23,7 +23,6 @@ export function questionContext(state, jobId, documents) {
   const job = state.jobs.find(item => item.id === jobId);
   return JSON.stringify({
     job: job && [job.id, job.company, job.role, job.description],
-    samples: state.sampleDocuments.map(sample => sample.storageKey),
     sources: Object.entries(documents).map(([key, doc]) => [key, doc.sourceHash, doc.draftVersion])
   });
 }

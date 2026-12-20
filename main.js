@@ -79,6 +79,7 @@ let selectionRequest = 0;
 let wordcraftPreviewQueue = Promise.resolve();
 let changingDocumentEditing = false;
 let pendingDocumentMutations = 0;
+let documentMutation = Promise.resolve();
 let apiValidationRequest = 0;
 let sessionRevision = null;
 let sessionWriteQueue = Promise.resolve();
@@ -1628,49 +1629,68 @@ async function draftAnswers(refs, draft) {
   const questionSources = [BASE_SOURCE_KEY, RESUME_SOURCE_KEY];
   if (job) questionSources.push(job.storage.resultKey, job.storage.resumeResultKey);
   const readSources = () => readQuestionSources(state, id, questionSources, SESSION_STATE_KEY, () => sessionRevision);
-  let usedAnswers = [];
+  let usedMaterial = [];
   const ensureCurrent = snapshot => {
-    // New saved answers are fine. Removing one withdraws material this draft may use.
-    const answerRemoved = usedAnswers.some(used => !state.savedAnswers.some(item => item.id === used.id));
-    if (pendingDocumentMutations || draft.moving || questionDrafts.get(id) !== draft || answerRemoved ||
+    // Additions to the Experience Bank are fine. Removing an item withdraws material this draft may use.
+    const bankIds = new Set([...state.sampleDocuments, ...state.savedAnswers].map(item => item.id));
+    const materialRemoved = usedMaterial.some(item => !bankIds.has(item.id));
+    if (draft.moving || questionDrafts.get(id) !== draft || materialRemoved ||
         questionContext(state, id, snapshot.documents) !== snapshot.context) {
       throw new Error('Documents or job details changed. Generate answers again with the latest information.');
     }
   };
-  // Runs inside the session queue, so this tab cannot change the session between the check and the write.
-  const recheckSources = async snapshot => {
-    const latest = await readSources();
-    ensureCurrent(snapshot);
-    if (latest.context !== snapshot.context) throw new Error('Documents changed. Generate answers again with the latest information.');
-    return latest;
+  // Let an open document change finish, then judge what it changed. The check and the
+  // operation share one place in the session queue, so this tab cannot write between them.
+  const withCurrentSources = async (snapshot, operation) => {
+    for (;;) {
+      while (pendingDocumentMutations) await documentMutation;
+      const result = await queueSessionWrite(async () => {
+        if (pendingDocumentMutations) return null;
+        const latest = await readSources();
+        if (pendingDocumentMutations) return null;
+        ensureCurrent(snapshot);
+        if (latest.context !== snapshot.context) throw new Error('Documents changed. Generate answers again with the latest information.');
+        return { value: await operation(latest.checks) };
+      });
+      if (result) return result.value;
+    }
   };
   button.disabled = input.readOnly = true;
   results.inert = true;
   status.textContent = 'Drafting answers…';
   try {
     const snapshot = await queueSessionWrite(readSources);
-    usedAnswers = state.savedAnswers;
+    usedMaterial = [...state.sampleDocuments, ...state.savedAnswers];
     const { sampleLettersText, savedAnswers } = sampleSearch(state.sampleDocuments, state.savedAnswers)(questions);
     const [baseLetterText, resumeText, currentCoverLetter, currentResume] = await Promise.all(questionSources.map(async source => {
       const blob = snapshot.documents[source].blob;
       return blob ? getContextText((await tailoringSources.prepare(source, blob)).paragraphs) : '';
     }));
-    await queueSessionWrite(async () => {
-      const { checks } = await recheckSources(snapshot);
-      await state.store.atomicUpdate({ checks: [...checks, questionCheck(id, draft.data)] });
-    });
-    ensureCurrent(snapshot);
+    await withCurrentSources(snapshot, checks =>
+      state.store.atomicUpdate({ checks: [...checks, questionCheck(id, draft.data)] }));
     const answers = await generateApplicationAnswers({
       questions, job, apiKey, promptSettings, baseLetterText, resumeText, sampleLettersText,
       currentCoverLetter, currentResume, savedAnswers
     });
     const items = answers.map((answer, index) => ({ question: questions[index], answer }));
-    const data = await queueSessionWrite(async () => {
-      const { checks } = await recheckSources(snapshot);
-      const write = saveQuestionDraft(state.store, id, draft.data, { input: input.value, items, edited: false }, checks);
-      await write.saved;
+    const changes = { input: input.value, items, edited: false };
+    const data = await withCurrentSources(snapshot, async checks => {
+      const write = saveQuestionDraft(state.store, id, draft.data, changes, checks);
+      try { await write.saved; }
+      catch (error) {
+        if (error.name === 'ConflictError') throw error;
+        return null;
+      }
       return write.data;
     });
+    if (!data) {
+      // Storage failed, but the answers are still good. Show them as an unsaved draft and try once more.
+      updateQuestionDraft(draft, changes);
+      renderAnswerFields(draft);
+      draft.notice.textContent = 'Saving…';
+      refreshOnboarding(refs);
+      return;
+    }
     draft.data = data;
     draft.savedVersion = data.version;
     // An earlier failed save may have left a recovery copy that this replaces.
@@ -3118,6 +3138,8 @@ async function runDocumentMutation(refs, operation) {
     return;
   }
   pendingDocumentMutations += 1;
+  let finished;
+  documentMutation = new Promise(resolve => { finished = resolve; });
   try {
     refreshControls(refs);
     await setEditorEditingEnabled(refs, false);
@@ -3127,6 +3149,7 @@ async function runDocumentMutation(refs, operation) {
     setStatusBanner(refs, `Couldn’t save this change: ${error?.message || String(error)}`, 'error');
   } finally {
     pendingDocumentMutations -= 1;
+    finished();
     await setEditorEditingEnabled(refs, true);
     refreshControls(refs);
   }
@@ -3586,6 +3609,12 @@ async function init() {
         await runDocumentMutation(refs, () => removeTailoredApplicationById(refs, actionJobId));
       }
       if (action === 'retry' && actionJobId) {
+        if (state.isRunning || pendingDocumentMutations || changingDocumentEditing) {
+          // A toast leaves the progress strip in place.
+          showToast(refs, state.isRunning ? 'Wait for generation to finish, then retry.'
+            : 'Wait for the current document action to finish, then retry.', 'warn', 3600);
+          return;
+        }
         if (!await selectPreview(refs, actionJobId)) return;
         const job = state.jobs.find(item => item.id === actionJobId);
         if (job) await runGeneration(refs, { job });
