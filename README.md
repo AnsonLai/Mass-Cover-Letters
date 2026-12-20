@@ -37,17 +37,19 @@ Questions and edited answers save in this browser for each job. If you start wit
 
 ## Experience Bank
 
-Drop past cover letters, project notes, performance reviews or writing samples into **Experience Bank**. You can select multiple DOCX files, UTF-8 plain text files (.txt) and Markdown files (.md or .markdown). Open **Review uploaded files** to remove individual files or clear all uploads. The primary cover letter and resume still require DOCX.
+Drop past cover letters, project notes, performance reviews or writing samples into **Experience Bank**. You can select multiple DOCX, PDF, plain text (.txt) and Markdown (.md or .markdown) files. The app skips files already in your bank and says why it skipped anything else. Scanned and password-protected PDFs can’t be read. The PDF reader downloads from cdnjs the first time you add a PDF, and your PDF is read in the browser. Open **Review uploaded files** to remove individual files or clear all uploads. The primary cover letter and resume still require DOCX.
 
-Choose **Save to Experience Bank** after checking an answer and filling in its bracketed prompts. This saves a separate copy in this browser. Later edits and deleting the original job leave the saved copy intact. Open **Saved answers** to review or remove it. **Clear uploaded files** leaves saved answers intact.
+Choose **Save to Experience Bank** after checking an answer and filling in its bracketed prompts. This saves a separate copy in this browser. Later edits and deleting the original job leave the saved copy intact. Open **Saved answers** to review, edit or remove it. An answer saved exactly as Gemini wrote it is labelled until you edit it or choose **Mark as checked**, and Gemini is told to rely on it only where your own documents agree. **Clear uploaded files** leaves saved answers intact. **Clear All Data** deletes the whole bank, so export a backup first.
 
-Optional examples are selected in the browser for each job or set of questions. The app stores sample text and saved answers in IndexedDB and builds a local BM25 search index when needed. Small collections fit in full. For larger collections, the app selects up to 10,000 characters of excerpts across the questions, excluding duplicate passages. Gemini receives selected text during generation. Searching requires no embedding service or additional API calls.
+Saving an edited answer adds a new version and keeps the old one listed. When two answers to the same question are nearly the same, only the newest is used for generation, and the other is labelled as an older version. Both are used if they name different employers or people. Editing an answer in the bank replaces it.
+
+Optional examples are selected in the browser for each job or set of questions. The app stores sample text and saved answers in IndexedDB and builds a local BM25 search index when needed. Collections of up to 30,000 characters are sent in full, apart from near-duplicates. For larger collections, the app picks the best matches for each question, then fills the remaining space with other passages. Gemini receives this text, with the file names, during generation. Saved answers include the question they answered, which Gemini is told to treat as context only. Searching requires no embedding service or additional API calls.
 
 ### Back up your Experience Bank
 
-Open **Export or import bank** and choose **Export backup**. Keep the JSON file private. It contains the original bank files, including any comments and metadata, and the questions and answers you explicitly saved for reuse. Your API key, base letter, resume, jobs and draft answers stay out of the backup.
+Open **Export or import bank** and choose **Export backup**. Keep the JSON file private. Backups that contain PDFs need this version of the app or later. The file contains the original bank files, including any comments and metadata, and the questions and answers you explicitly saved for reuse. Your API key, base letter, resume, jobs and draft answers stay out of the backup.
 
-Choose **Import backup** in another browser or on another computer to merge the contents. The app skips identical files and answers that differ only in spacing. It checks the entire backup before saving anything and supports earlier DOCX-only backups.
+Choose **Import backup** in another browser or on another computer to merge the contents. The app skips identical files and answers that differ only in spacing. It checks the entire backup before saving anything. If a file in the backup can’t be read, the app names it and imports the rest. Earlier DOCX-only backups still work.
 
 ## Typical Workflow
 

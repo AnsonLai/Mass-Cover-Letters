@@ -56,6 +56,7 @@ test('application answers include current documents and preserve evidence from l
       assert.match(instructions, /transferable skills/);
       assert.match(instructions, /at most one/);
       assert.match(instructions, /Do not invent/);
+      assert.match(instructions, /Never claim other people's/);
       return Response.json({ candidates: [{ content: { parts: [{ text: '{"answers":["I coordinated shifts."]}' }] } }] });
     }
   });
@@ -64,6 +65,10 @@ test('application answers include current documents and preserve evidence from l
 test('application answers require evidence and reject incomplete or empty answers', async () => {
   const questions = ['First?', 'Second?'];
   await assert.rejects(generateApplicationAnswers({ questions }), /Upload a resume/);
+  // An earlier question is context, so it cannot stand in for evidence.
+  await assert.rejects(generateApplicationAnswers({
+    questions, savedAnswers: [{ question: 'Earlier question?', answer: ' ' }]
+  }), /Upload a resume/);
   for (const answers of [['Only one'], ['First', '  '], ['First', 42]]) {
     await assert.rejects(generateApplicationAnswers({
       questions, resumeText: 'Excel',
@@ -238,4 +243,38 @@ test('validateGeminiApiKey retries transient 503 responses before succeeding', a
   assert.equal(calls, 2);
   assert.equal(result.model, 'gemini-4-hydrogen');
   assert.equal(result.selectedModelAvailable, true);
+});
+
+test('a response that stalls after its headers times out and is retried', { timeout: 20000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let attempts = 0;
+  let settled = false;
+  const request = generateApplicationAnswers({
+    questions: ['Office experience?'], resumeText: 'Excel',
+    fetchFn: async (_, { signal }) => {
+      attempts += 1;
+      return new Response(new ReadableStream({
+        start(controller) {
+          signal.addEventListener('abort', () => controller.error(new DOMException('Aborted', 'AbortError')));
+        }
+      }));
+    }
+  }).catch(error => error).finally(() => { settled = true; });
+  // Three 90-second attempts plus backoff finish well within ten minutes.
+  for (let second = 0; second < 600 && !settled; second += 1) {
+    t.mock.timers.tick(1000);
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.equal(settled, true, 'the request never finished');
+  assert.match((await request).message, /timed out/);
+  assert.equal(attempts, 3);
+});
+
+test('a malformed response body fails without repeating the request', async () => {
+  let attempts = 0;
+  await assert.rejects(generateApplicationAnswers({
+    questions: ['Office experience?'], resumeText: 'Excel',
+    fetchFn: async () => { attempts += 1; return new Response('not json'); }
+  }), SyntaxError);
+  assert.equal(attempts, 1);
 });

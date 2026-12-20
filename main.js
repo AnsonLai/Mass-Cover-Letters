@@ -16,7 +16,7 @@ import {
   normalizeGeminiModel,
   normalizePromptSettings,
   validateGeminiApiKey
-} from './cover-letter-ai.js?v=experience-bank';
+} from './cover-letter-ai.js?v=bank-fixes';
 import {
   acceptAllTrackedChangesInZip,
   applyOperationsInBatches,
@@ -36,16 +36,19 @@ import {
 import {
   createDocumentStore
 } from './document-store.js?v=2026-12-11-atomic';
-import { readDraftBlob, readDocuments, documentChecks, draftKeyFor } from './wordcraft-drafts.js?v=2026-12-11-atomic';
+import { fingerprintBlob, readDraftBlob, readDocuments, documentChecks, draftKeyFor } from './wordcraft-drafts.js?v=2026-12-11-atomic';
 import { createTailoringSourceCache } from './tailoring-source-cache.js';
-import { attachAnswerSave } from './answer-save.js?v=experience-bank';
-import { bankFileType, readBankText, createSampleSearch, retrieveJobSamples, sameAnswer, sampleTextKey, SAVED_ANSWERS_KEY } from './experience-bank.js?v=experience-bank';
-import { exportSamples, readSampleBackup } from './sample-backup.js?v=experience-bank';
-import { questionKey, questionCheck, saveQuestionDraft, questionContext, readQuestionSources } from './question-drafts.js?v=saved-answers';
+import { attachAnswerSave } from './answer-save.js?v=bank-fixes';
+import {
+  readBankText, createSampleSearch, retrieveJobSamples, normalizedAnswer, sampleTextKey, hasUnfinishedPrompt,
+  PROMPT_PATTERN, SAVED_ANSWERS_KEY, olderVersions, isAnswerSaved, saveAnswer, editAnswer, markAnswerChecked
+} from './experience-bank.js?v=bank-fixes';
+import { exportSamples, readSampleBackup } from './sample-backup.js?v=bank-fixes';
+import { questionKey, questionCheck, saveQuestionDraft, questionContext, readQuestionSources } from './question-drafts.js?v=bank-fixes';
 import {
   isTourActive,
   startGuidedTour
-} from './tour.js?v=experience-bank';
+} from './tour.js?v=bank-fixes';
 import {
   formatJobDisplayName,
   getReportableEditWarnings,
@@ -62,10 +65,11 @@ import {
   hideProgressStrip,
   setStatusBanner,
   showToast
-} from './ui.js?v=experience-bank';
+} from './ui.js?v=bank-fixes';
 
 const AUTHOR_NAME = 'Application Station';
 const RUN_ALL_CONCURRENCY = 2;
+const UNREADABLE_NOTE = ' (couldn’t be read. Reload, or upload it again.)';
 const BASE_SOURCE_KEY = 'base:source';
 const RESUME_SOURCE_KEY = 'resume:source';
 const SAMPLE_SOURCE_KEY_PREFIX = 'sample:source';
@@ -78,6 +82,7 @@ let selectionRequest = 0;
 let wordcraftPreviewQueue = Promise.resolve();
 let changingDocumentEditing = false;
 let pendingDocumentMutations = 0;
+let documentMutation = Promise.resolve();
 let apiValidationRequest = 0;
 let sessionRevision = null;
 let sessionWriteQueue = Promise.resolve();
@@ -515,6 +520,10 @@ function hasResumeDocument() {
   return Boolean(state.resumeDocument.fileName);
 }
 
+function getQueuedJobs() {
+  return state.jobs.filter(job => ['queued', 'retry'].includes(job.status));
+}
+
 function hasCompletedJobs() {
   return state.jobs.some(job => job.status === 'done' || job.status === 'partial');
 }
@@ -891,7 +900,11 @@ function refreshControls(refs) {
   refs.exportSamplesBtn.disabled = !canTransfer || !(state.sampleDocuments.length || state.savedAnswers.length);
   setActionEnabled(refs, 'clearApplicationsBtn', state.jobs.length > 0 && !state.isRunning);
   refs.runSelectedBtn.title = canRunSelected ? '' : runDisabledReason;
-  refs.runAllBtn.title = canRunAll ? '' : runDisabledReason;
+  const redoesAll = state.jobs.length > 0 && !getQueuedJobs().length;
+  // A run empties the queue as it goes, so keep the label it started with.
+  if (!state.isRunning) refs.runAllBtn.textContent = redoesAll ? 'Redo All' : 'Generate All';
+  refs.runAllBtn.title = !canRunAll ? runDisabledReason
+    : redoesAll ? 'Regenerates every application and replaces any edits you made' : '';
   refs.runMenuBtn.title = canRunAll ? '' : runDisabledReason;
   refs.downloadBtn.title = canExportSelected ? '' : 'Generate a tailored letter first';
   refs.downloadAllBtn.title = canExportAll ? '' : 'Generate a tailored letter first';
@@ -1050,7 +1063,8 @@ function refreshOnboarding(refs) {
   refs.onboardingProgressText.textContent = `Setup ${progress.completeCount}/${progress.totalCount}`;
   refs.onboardingPillBtn.setAttribute('aria-expanded', state.onboarding.expanded ? 'true' : 'false');
 
-  if (progress.allComplete && !state.onboarding.completedToastShown && !state.onboarding.dismissed && !state.onboarding.forcedOpen) {
+  // Finishing the question steps leaves the cover letter steps to do.
+  if (progress.allComplete && !questions && !state.onboarding.completedToastShown && !state.onboarding.dismissed && !state.onboarding.forcedOpen) {
     state.onboarding.completedToastShown = true;
     state.onboarding.dismissed = true;
     setStoredOnboardingDismissed(true);
@@ -1235,22 +1249,35 @@ function updateQuestionDraft(draft, changes) {
   // An immediate reload can abort IndexedDB before its version check completes.
   // Keep a tab-local copy until the transaction commits.
   draft.pendingVersions ??= new Set();
+  draft.failedVersions ??= new Set();
   const previous = draft.data.version ?? null;
   draft.pendingVersions.add(previous);
   const { data, saved } = saveQuestionDraft(state.store, draft.id, draft.data, changes);
   draft.data = data;
   try {
-    sessionStorage.setItem(key, JSON.stringify({ data, revision: sessionRevision, previous: [...draft.pendingVersions] }));
+    sessionStorage.setItem(key, JSON.stringify({
+      data, revision: sessionRevision, previous: [...new Set([...draft.pendingVersions, draft.savedVersion])]
+    }));
   } catch { /* IndexedDB remains the primary store. */ }
   draft.notice.textContent = 'Saving…';
   saved.then(() => {
     draft.pendingVersions.delete(previous);
+    draft.savedVersion = data.version;
     if (draft.data === data) {
       try { sessionStorage.removeItem(key); } catch { /* Storage may be restricted. */ }
       showQuestionSaveStatus(draft);
     }
   }).catch(error => {
     draft.pendingVersions.delete(previous);
+    draft.failedVersions.add(data.version);
+    if (draft.data !== data) return;
+    // This version was never stored. The next save must build on the one that was.
+    draft.data = { ...data, version: draft.savedVersion };
+    if (error.name === 'ConflictError' && draft.failedVersions.has(previous)) {
+      // Only our own failed save caused this conflict, so save the latest text again.
+      updateQuestionDraft(draft, {});
+      return;
+    }
     draft.notice.textContent = error.name === 'ConflictError'
       ? 'Another tab changed this draft. Copy your edits before reloading.'
       : 'Could not save this draft. Copy your edits before leaving.';
@@ -1274,7 +1301,9 @@ async function restoreQuestionDrafts() {
     const key = pendingQuestionKey(id);
     let pending;
     try { pending = JSON.parse(sessionStorage.getItem(key)); } catch { /* No recovery copy. */ }
-    if (pending?.data && !data && pending.revision !== sessionRevision) {
+    const canApply = pending?.data && pending.revision === sessionRevision
+      && pending.previous?.includes(data?.version ?? null);
+    if (pending?.data && !data && !canApply) {
       const archive = `${key}:recovery:${pending.data.version}`;
       try {
         sessionStorage.setItem(archive, JSON.stringify(pending));
@@ -1283,7 +1312,7 @@ async function restoreQuestionDrafts() {
       } catch { detachedEdits.set(key, pending.data); }
       continue;
     }
-    if (pending?.revision === sessionRevision && pending?.previous?.includes(data?.version ?? null)) {
+    if (canApply) {
       await state.store.atomicUpdate({
         checks: [questionCheck(id, data), { key: SESSION_STATE_KEY, field: 'revision', expected: sessionRevision }],
         json: [[questionKey(id), pending.data]]
@@ -1297,7 +1326,7 @@ async function restoreQuestionDrafts() {
     if (pending && !recovery) {
       try { sessionStorage.removeItem(key); } catch { /* Storage may be restricted. */ }
     }
-    if (data) questionDrafts.set(id, { id, data, recovery });
+    if (data) questionDrafts.set(id, { id, data, recovery, savedVersion: data.version ?? null });
   }
   try {
     const selection = sessionStorage.getItem(questionSelectionKey());
@@ -1340,7 +1369,7 @@ function createAnswerEditor(field, tools) {
     const text = field.value;
     const words = text.match(/\S+/g)?.length || 0;
     count.textContent = `${words} ${words === 1 ? 'word' : 'words'}`;
-    prompts = [...text.matchAll(/\[[^\[\]]+\]/g)];
+    prompts = [...text.matchAll(PROMPT_PATTERN)];
     jump.hidden = !prompts.length;
     jump.textContent = prompts.length === 1 ? 'Fill in detail' : `${prompts.length} details to fill in`;
     backdrop.replaceChildren();
@@ -1366,51 +1395,130 @@ function createAnswerEditor(field, tools) {
   return editor;
 }
 
-async function saveCompletedAnswer(refs, question, answer) {
+async function saveCompletedAnswer(refs, question, answer, unreviewed) {
   if (!state.store.isPersistent) throw new Error('Browser storage is unavailable. Copy this answer before leaving.');
-  if (!answer.trim() || /[\[\]]/.test(answer)) throw new Error('Finish the answer before saving.');
+  if (!answer.trim() || hasUnfinishedPrompt(answer)) throw new Error('Finish the answer before saving.');
   if (pendingDocumentMutations) throw new Error('Finish the current document change and try again.');
-  const entry = { id: crypto.randomUUID(), question, answer };
-  await persistSessionState({
-    changeAnswers: items => items.some(item => sameAnswer(item.answer, answer)) ? items : [...items, entry]
-  });
+  await persistSessionState({ changeAnswers: items => saveAnswer(items, { question, answer, unreviewed }) });
+  protectBankStorage();
   renderUi(refs);
+}
+
+// Ask the browser not to evict the bank when disk space runs low. Asked once per
+// visit, and only after something was saved, because Firefox shows a prompt.
+let storageProtectionRequested = false;
+function protectBankStorage() {
+  if (storageProtectionRequested || !state.store.isPersistent) return;
+  storageProtectionRequested = true;
+  navigator.storage?.persist?.().catch(() => {});
+}
+
+// Text being edited in the bank, by answer ID. Kept here so redrawing the list cannot lose it.
+const savedAnswerEdits = new Map();
+function warnAboutUnsavedAnswers(event) {
+  const unsaved = state.savedAnswers.some(item => savedAnswerEdits.has(item.id)
+    && savedAnswerEdits.get(item.id).trim() !== item.answer.trim());
+  if (unsaved) event.preventDefault();
 }
 
 function renderSavedAnswers(refs) {
   const panel = refs.savedAnswersPanel;
   panel.hidden = !state.savedAnswers.length;
-  const version = state.savedAnswers.map(item => item.id).join(',');
+  const version = JSON.stringify(state.savedAnswers.map(item => [item.id, item.savedAt, item.unreviewed]));
   if (panel.dataset.version === version) return;
   panel.dataset.version = version;
   panel.querySelector('summary').textContent = `Saved answers (${state.savedAnswers.length})`;
   const list = panel.querySelector('ul');
+  const older = olderVersions(state.savedAnswers);
+  const makeButton = (text, label, onClick) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'secondary-btn mini-btn';
+    button.textContent = text;
+    button.setAttribute('aria-label', label);
+    button.addEventListener('click', onClick);
+    return button;
+  };
   list.replaceChildren(...state.savedAnswers.map((item, index) => {
     const row = document.createElement('li');
+    const focusRow = () => (list.children[index] || list.lastElementChild)?.querySelector('button') || refs.samplesDropZone;
+    const change = async (button, changeAnswers, done, failed) => {
+      button.disabled = true;
+      try {
+        await persistSessionState({ changeAnswers });
+        savedAnswerEdits.delete(item.id);
+        renderUi(refs);
+        focusRow().focus();
+        showToast(refs, done, 'success');
+      } catch (error) {
+        button.disabled = false;
+        showToast(refs, error.name === 'ConflictError' || !state.savedAnswers.some(entry => entry.id === item.id)
+          ? 'Another tab made changes. Copy any edits, then reload.' : failed, 'error');
+      }
+    };
     const question = document.createElement('strong');
     question.textContent = item.question;
-    const text = document.createElement('p');
-    text.textContent = item.answer;
-    const remove = document.createElement('button');
-    remove.type = 'button';
-    remove.className = 'secondary-btn mini-btn';
-    remove.textContent = 'Remove answer';
-    remove.setAttribute('aria-label', `Remove saved answer for ${item.question}`);
-    remove.addEventListener('click', async () => {
-      if (!confirm('Remove this answer from future applications? Your draft will stay unchanged.')) return;
-      remove.disabled = true;
-      try {
-        await persistSessionState({ changeAnswers: items => items.filter(entry => entry.id !== item.id) });
-        renderUi(refs);
-        const next = list.children[index] || list.lastElementChild;
-        (next?.querySelector('button') || refs.samplesDropZone).focus();
-        showToast(refs, 'Saved answer removed.', 'success');
-      } catch (error) {
-        remove.disabled = false;
-        showToast(refs, error.name === 'ConflictError' ? 'Another tab made changes. Reload before removing this answer.' : 'Could not remove the saved answer.', 'error');
+
+    const show = () => {
+      const actions = document.createElement('div');
+      actions.className = 'saved-answer-actions';
+      if (savedAnswerEdits.has(item.id)) {
+        const closeEditor = () => {
+          savedAnswerEdits.delete(item.id);
+          show();
+          focusRow().focus();
+        };
+        const field = document.createElement('textarea');
+        field.rows = 6;
+        field.value = savedAnswerEdits.get(item.id);
+        field.setAttribute('aria-label', `Saved answer for ${item.question}`);
+        const save = makeButton('Save changes', `Save changes to the answer for ${item.question}`, () => {
+          const answer = field.value.trim();
+          if (answer === item.answer.trim()) return closeEditor();
+          change(save, items => editAnswer(items, item.id, answer), 'Saved answer updated.', 'Could not save your changes. Please try again.');
+        });
+        const update = () => {
+          savedAnswerEdits.set(item.id, field.value);
+          const unfinished = hasUnfinishedPrompt(field.value);
+          save.disabled = !field.value.trim() || unfinished;
+          save.title = unfinished ? 'Replace bracketed prompts before saving.' : '';
+        };
+        field.addEventListener('input', update);
+        update();
+        actions.append(save, makeButton('Cancel', `Cancel editing the answer for ${item.question}`, closeEditor));
+        row.replaceChildren(question, field, actions);
+        return;
       }
-    });
-    row.append(question, text, remove);
+      const text = document.createElement('p');
+      text.textContent = item.answer;
+      row.replaceChildren(question, text);
+      for (const message of [
+        older.has(item.id) && 'Older version. A newer one is used instead.',
+        item.unreviewed && 'Saved as Gemini wrote it. Check the facts before you rely on it.'
+      ].filter(Boolean)) {
+        const note = document.createElement('p');
+        note.className = 'saved-answer-note';
+        note.textContent = message;
+        row.append(note);
+      }
+      actions.append(makeButton('Edit', `Edit saved answer for ${item.question}`, () => {
+        savedAnswerEdits.set(item.id, item.answer);
+        show();
+        row.querySelector('textarea').focus();
+      }));
+      if (item.unreviewed) {
+        const checked = makeButton('Mark as checked', `Mark the answer for ${item.question} as checked`, () =>
+          change(checked, items => markAnswerChecked(items, item.id), 'Answer marked as checked.', 'Could not update the saved answer.'));
+        actions.append(checked);
+      }
+      const remove = makeButton('Remove answer', `Remove saved answer for ${item.question}`, () => {
+        if (!confirm('Remove this answer from future applications? Your draft will stay unchanged.')) return;
+        change(remove, items => items.filter(entry => entry.id !== item.id), 'Saved answer removed.', 'Could not remove the saved answer.');
+      });
+      actions.append(remove);
+      row.append(actions);
+    };
+    show();
     return row;
   }));
 }
@@ -1442,7 +1550,7 @@ function renderAnswerFields(draft) {
     field.addEventListener('input', () => {
       feedback.textContent = '';
       const updated = draft.data.items.slice();
-      updated[index] = { question, answer: field.value };
+      updated[index] = { ...updated[index], answer: field.value };
       updateQuestionDraft(draft, { items: updated, edited: true });
     });
     copy.addEventListener('click', async () => {
@@ -1457,8 +1565,15 @@ function renderAnswerFields(draft) {
     tools.append(feedback, copy);
     draft.saveControls.push(attachAnswerSave({
       field, tools, question,
-      isSaved: (_, text) => state.savedAnswers.some(item => sameAnswer(item.answer, text)),
-      save: (prompt, text) => saveCompletedAnswer(draft.refs, prompt, text)
+      isSaved: (prompt, text) => isAnswerSaved(state.savedAnswers, { question: prompt, answer: text }),
+      save: async (prompt, text) => {
+        const { generated } = draft.data.items[index];
+        // Drafts from before this was recorded only know whether anything was edited.
+        const unreviewed = generated === undefined ? !draft.data.edited
+          : normalizedAnswer(text) === normalizedAnswer(generated);
+        await saveCompletedAnswer(draft.refs, prompt, text, unreviewed);
+        return unreviewed ? 'Saved as Gemini wrote it. Check the facts before you reuse it.' : '';
+      }
     }));
     section.append(label, tools);
     return section;
@@ -1515,7 +1630,7 @@ function showDraftConflict(refs, draft) {
 
 function renderQuestionForm(refs, job) {
   const id = job?.id ?? null;
-  if (!questionDrafts.has(id)) questionDrafts.set(id, { id, data: {} });
+  if (!questionDrafts.has(id)) questionDrafts.set(id, { id, data: {}, savedVersion: null });
   const draft = questionDrafts.get(id);
   if (!draft.form) {
     const form = refs.questionsTemplate.content.querySelector('form').cloneNode(true);
@@ -1603,37 +1718,72 @@ async function draftAnswers(refs, draft) {
   const questionSources = [BASE_SOURCE_KEY, RESUME_SOURCE_KEY];
   if (job) questionSources.push(job.storage.resultKey, job.storage.resumeResultKey);
   const readSources = () => readQuestionSources(state, id, questionSources, SESSION_STATE_KEY, () => sessionRevision);
+  let usedMaterial = [];
   const ensureCurrent = snapshot => {
-    if (pendingDocumentMutations || draft.moving || questionDrafts.get(id) !== draft ||
+    // Additions to the Experience Bank are fine. Removing an item withdraws material this draft may use.
+    const bankIds = new Set([...state.sampleDocuments, ...state.savedAnswers].map(item => item.id));
+    const materialRemoved = usedMaterial.some(item => !bankIds.has(item.id));
+    if (draft.moving || questionDrafts.get(id) !== draft || materialRemoved ||
         questionContext(state, id, snapshot.documents) !== snapshot.context) {
       throw new Error('Documents or job details changed. Generate answers again with the latest information.');
+    }
+  };
+  // Let an open document change finish, then judge what it changed. The check and the
+  // operation share one place in the session queue, so this tab cannot write between them.
+  const withCurrentSources = async (snapshot, operation) => {
+    for (;;) {
+      while (pendingDocumentMutations) await documentMutation;
+      const result = await queueSessionWrite(async () => {
+        if (pendingDocumentMutations) return null;
+        const latest = await readSources();
+        if (pendingDocumentMutations) return null;
+        ensureCurrent(snapshot);
+        if (latest.context !== snapshot.context) throw new Error('Documents changed. Generate answers again with the latest information.');
+        return { value: await operation(latest.checks) };
+      });
+      if (result) return result.value;
     }
   };
   button.disabled = input.readOnly = true;
   results.inert = true;
   status.textContent = 'Drafting answers…';
   try {
-    const snapshot = await readSources();
+    const snapshot = await queueSessionWrite(readSources);
+    usedMaterial = [...state.sampleDocuments, ...state.savedAnswers];
     const { sampleLettersText, savedAnswers } = sampleSearch(state.sampleDocuments, state.savedAnswers)(questions);
     const [baseLetterText, resumeText, currentCoverLetter, currentResume] = await Promise.all(questionSources.map(async source => {
       const blob = snapshot.documents[source].blob;
       return blob ? getContextText((await tailoringSources.prepare(source, blob)).paragraphs) : '';
     }));
-    ensureCurrent(snapshot);
-    await state.store.atomicUpdate({ checks: [...snapshot.checks, questionCheck(id, draft.data)] });
-    ensureCurrent(snapshot);
+    await withCurrentSources(snapshot, checks =>
+      state.store.atomicUpdate({ checks: [...checks, questionCheck(id, draft.data)] }));
     const answers = await generateApplicationAnswers({
       questions, job, apiKey, promptSettings, baseLetterText, resumeText, sampleLettersText,
       currentCoverLetter, currentResume, savedAnswers
     });
-    const latest = await readSources();
-    ensureCurrent(snapshot);
-    if (latest.context !== snapshot.context) throw new Error('Documents changed. Generate answers again with the latest information.');
-    const items = answers.map((answer, index) => ({ question: questions[index], answer }));
-    const { data, saved } = saveQuestionDraft(state.store, id, draft.data,
-      { input: input.value, items, edited: false }, latest.checks);
-    await saved;
+    const items = answers.map((answer, index) => ({ question: questions[index], answer, generated: answer }));
+    const changes = { input: input.value, items, edited: false };
+    const data = await withCurrentSources(snapshot, async checks => {
+      const write = saveQuestionDraft(state.store, id, draft.data, changes, checks);
+      try { await write.saved; }
+      catch (error) {
+        if (error.name === 'ConflictError') throw error;
+        return null;
+      }
+      return write.data;
+    });
+    if (!data) {
+      // Storage failed, but the answers are still good. Show them as an unsaved draft and try once more.
+      updateQuestionDraft(draft, changes);
+      renderAnswerFields(draft);
+      draft.notice.textContent = 'Saving…';
+      refreshOnboarding(refs);
+      return;
+    }
     draft.data = data;
+    draft.savedVersion = data.version;
+    // An earlier failed save may have left a recovery copy that this replaces.
+    try { sessionStorage.removeItem(pendingQuestionKey(id)); } catch { /* Storage may be restricted. */ }
     renderAnswerFields(draft);
     refreshOnboarding(refs);
   } catch (error) {
@@ -1674,11 +1824,11 @@ function renderUi(refs) {
   if (state.previewType === 'questions') renderQuestionForm(refs, selectedJob);
 
   refs.baseFileMeta.textContent = state.baseDocument.fileName
-    ? `Base: ${state.baseDocument.fileName}`
+    ? `Base: ${state.baseDocument.fileName}${state.baseDocument.unreadable ? UNREADABLE_NOTE : ''}`
     : 'No base letter uploaded.';
 
   refs.resumeFileMeta.textContent = state.resumeDocument.fileName
-    ? `Resume: ${state.resumeDocument.fileName}`
+    ? `Resume: ${state.resumeDocument.fileName}${state.resumeDocument.unreadable ? UNREADABLE_NOTE : ''}`
     : 'No resume uploaded.';
 
   renderBankFiles(refs);
@@ -1761,9 +1911,19 @@ function createSessionSnapshot(current) {
   };
 }
 
+// Session writes run one at a time, each starting from the last committed state.
+function queueSessionWrite(operation) {
+  const write = sessionWriteQueue.then(operation);
+  sessionWriteQueue = write.catch(() => {});
+  return write;
+}
+
 async function persistSessionState({ changes = {}, jobUpdates = [], checks = [], blobs = [], json = [], remove = [], increment = [], clear = false, changeAnswers } = {}) {
   if (!state.store) return;
-  const write = sessionWriteQueue.then(async () => {
+  // Until restore finishes, a snapshot would omit files that are still loading.
+  if (!sessionReady) throw new Error('Your saved applications haven’t finished loading. Wait a moment, or reload this page.');
+  return queueSessionWrite(async () => {
+    if (typeof changes === 'function') changes = changes(state);
     // Apply rapid saves against the last committed set, not a stale click-time copy.
     if (changeAnswers) {
       const savedAnswers = changeAnswers(state.savedAnswers);
@@ -1772,7 +1932,13 @@ async function persistSessionState({ changes = {}, jobUpdates = [], checks = [],
       json = [...json, [SAVED_ANSWERS_KEY, savedAnswers]];
     }
     const current = { ...state, ...changes };
-    current.jobs = current.jobs.map(job => jobUpdates.find(update => update.id === job.id) || job);
+    // Each update returns only the fields it owns, based on the job as it is now.
+    const updatedFields = new Map();
+    for (const { id, change } of jobUpdates) {
+      const job = current.jobs.find(item => item.id === id);
+      if (job) updatedFields.set(job, change(job));
+    }
+    current.jobs = current.jobs.map(job => updatedFields.has(job) ? { ...job, ...updatedFields.get(job) } : job);
     const snapshot = createSessionSnapshot(current);
     snapshot.revision = crypto.randomUUID();
     await state.store.atomicUpdate({
@@ -1781,10 +1947,8 @@ async function persistSessionState({ changes = {}, jobUpdates = [], checks = [],
     });
     sessionRevision = snapshot.revision;
     Object.assign(state, changes);
-    for (const update of jobUpdates) Object.assign(state.jobs.find(job => job.id === update.id), update);
+    for (const [job, fields] of updatedFields) Object.assign(job, fields);
   });
-  sessionWriteQueue = write.catch(() => {});
-  return write;
 }
 
 async function restoreSessionState() {
@@ -1838,8 +2002,9 @@ async function restoreSessionState() {
       state.baseDocument.paragraphs = await loadParagraphsFromBlob(baseBlob, state.baseDocument.fileName);
     } catch (error) {
       console.warn('[Application Station] Failed to restore base cover letter:', error?.message || String(error));
-      state.baseDocument.fileName = '';
+      // The file is still stored. Keep its name so a later save cannot lose it.
       state.baseDocument.paragraphs = [];
+      state.baseDocument.unreadable = true;
     }
   }
 
@@ -1851,8 +2016,9 @@ async function restoreSessionState() {
       state.resumeDocument.paragraphs = await loadParagraphsFromBlob(resumeBlob, state.resumeDocument.fileName);
     } catch (error) {
       console.warn('[Application Station] Failed to restore resume:', error?.message || String(error));
-      state.resumeDocument.fileName = '';
+      // The file is still stored. Keep its name so a later save cannot lose it.
       state.resumeDocument.paragraphs = [];
+      state.resumeDocument.unreadable = true;
     }
   }
 
@@ -1865,17 +2031,14 @@ async function restoreSessionState() {
     const sampleBlob = restored.blobs[storageKey];
     if (!sampleBlob) continue;
 
+    const sample = { id: sampleId, fileName, storageKey, text: '' };
     try {
-      const text = restored.json[sampleTextKey(storageKey)] ?? await readBankText(sampleBlob, fileName, loadParagraphsFromBlob);
-      state.sampleDocuments.push({
-        id: sampleId,
-        fileName,
-        storageKey,
-        text
-      });
+      sample.text = restored.json[sampleTextKey(storageKey)] ?? await readBankText(sampleBlob, fileName, loadParagraphsFromBlob);
     } catch (error) {
       console.warn('[Application Station] Failed to restore Experience Bank file:', error?.message || String(error));
+      sample.unreadable = true;
     }
+    state.sampleDocuments.push(sample);
   }
 
   if (!state.jobs.some(job => job.id === state.selectedJobId)) {
@@ -1890,7 +2053,8 @@ async function restoreSessionState() {
       || state.savedAnswers.length > 0
       || state.jobs.length > 0
     ),
-    jobCount: state.jobs.length
+    jobCount: state.jobs.length,
+    unreadable: [state.baseDocument, state.resumeDocument, ...state.sampleDocuments].some(item => item.unreadable)
   };
 }
 
@@ -2071,8 +2235,8 @@ async function renderSelectedPreview(refs) {
 async function saveSelectedJobMetadata(refs) {
   const selectedJob = getSelectedJob();
   if (!selectedJob) return;
-  const updatedJob = { ...selectedJob, company: refs.editJobCompanyInput.value.trim(), role: refs.editJobRoleInput.value.trim() };
-  await persistSessionState({ jobUpdates: [updatedJob] });
+  const names = { company: refs.editJobCompanyInput.value.trim(), role: refs.editJobRoleInput.value.trim() };
+  await persistSessionState({ jobUpdates: [{ id: selectedJob.id, change: () => names }] });
   state.editingJobMetaId = null;
   renderUi(refs);
 }
@@ -2083,8 +2247,12 @@ function cancelSelectedJobMetadataEdit(refs) {
 }
 
 async function clearAllData() {
-  if (!confirm('Clear all saved documents, jobs, settings, and API key from this browser?')) return;
+  const bank = state.sampleDocuments.length || state.savedAnswers.length
+    ? `\n\nThis also deletes your Experience Bank: ${describeSamples(state.sampleDocuments.length, state.savedAnswers.length)}. To keep it, cancel and choose Export backup first.`
+    : '';
+  if (!confirm(`Clear all saved documents, jobs, settings, and API key from this browser?${bank}`)) return;
   const empty = createAppState();
+  savedAnswerEdits.clear();
   await persistSessionState({
     clear: true,
     changes: {
@@ -2167,30 +2335,42 @@ async function setResumeFile(refs, file) {
   await renderSelectedPreview(refs);
 }
 
+function listSkipped(skipped) {
+  const named = skipped.slice(0, 3).map(({ fileName, reason }) => `“${fileName}” (${reason})`).join(', ');
+  return skipped.length > 3 ? `${named} and ${skipped.length - 3} more` : named;
+}
+
 async function addSampleFiles(refs, files) {
   const samples = [];
   const blobs = [];
+  const skipped = [];
+  showToast(refs, files.length === 1 ? 'Reading file…' : `Reading ${files.length} files…`, 'info', 60000);
+  const stored = await state.store.readRecords({ blobs: state.sampleDocuments.map(item => item.storageKey), json: [] });
+  const known = Object.values(stored.blobs).filter(Boolean);
   for (const file of files) {
-    if (!bankFileType(file.name)) continue;
-    let text;
     try {
-      text = await readBankText(file, file.name, loadParagraphsFromBlob);
-    } catch {
-      continue;
+      // Only files of the same size can match, so most are never read.
+      const candidates = known.filter(blob => blob.size === file.size);
+      if (candidates.length) {
+        const hash = await fingerprintBlob(file);
+        for (const blob of candidates) {
+          if (await fingerprintBlob(blob) === hash) throw new Error('already in your bank');
+        }
+      }
+      const text = await readBankText(file, file.name, loadParagraphsFromBlob);
+      const id = createJobId();
+      const storageKey = buildSampleSourceKey(id);
+      blobs.push([storageKey, file]);
+      samples.push({ id, fileName: file.name, storageKey, text });
+      known.push(file);
+    } catch (error) {
+      skipped.push({ fileName: file.name, reason: error.message });
     }
-    if (!text) continue;
-    const sampleId = createJobId();
-    const storageKey = buildSampleSourceKey(sampleId);
-    blobs.push([storageKey, file]);
-    samples.push({
-      id: sampleId,
-      fileName: file.name,
-      storageKey,
-      text
-    });
   }
+  const skippedNote = skipped.length ? `Skipped ${listSkipped(skipped)}.` : '';
   if (!samples.length) {
-    setStatusBanner(refs, 'Choose a readable DOCX, TXT or Markdown file with text.', 'error');
+    const repeats = skipped.every(item => item.reason === 'already in your bank');
+    setStatusBanner(refs, `Nothing was added. ${skippedNote}`, repeats ? 'warn' : 'error');
     return;
   }
   const sampleDocuments = [...state.sampleDocuments, ...samples];
@@ -2199,9 +2379,8 @@ async function addSampleFiles(refs, files) {
     json: samples.map(sample => [sampleTextKey(sample.storageKey), sample.text])
   });
 
-  const skippedCount = files.length - samples.length;
-  const skippedNote = skippedCount ? ` Skipped ${skippedCount} unreadable or unsupported.` : '';
-  setStatusBanner(refs, `Added ${samples.length} file${samples.length === 1 ? '' : 's'} to your Experience Bank.${skippedNote}`, skippedCount ? 'warn' : 'success');
+  protectBankStorage();
+  setStatusBanner(refs, `Added ${samples.length} file${samples.length === 1 ? '' : 's'} to your Experience Bank. ${skippedNote}`.trim(), skipped.length ? 'warn' : 'success');
   renderUi(refs);
   setMascotMood('happy', 'I’ll look here for relevant examples.');
 }
@@ -2229,14 +2408,17 @@ async function transferSamples(refs, file = null) {
     const originals = samples.map(item => ({ fileName: item.fileName, blob: blobs[item.storageKey] }));
     if (!file) {
       const backup = await exportSamples(originals, answers);
-      downloadBlob(backup, `experience-bank-${new Date().toISOString().slice(0, 10)}.json`);
+      downloadBlob(backup, `experience-bank-${new Date().toLocaleDateString('en-CA')}.json`);
       status.textContent = `Exported ${describeSamples(samples.length, answers.length)}.`;
       return;
     }
     const imported = await readSampleBackup(file, originals, answers, (blob, name) =>
       readBankText(blob, name, loadParagraphsFromBlob));
+    const unreadable = imported.unreadable.length
+      ? ` Skipped ${listSkipped(imported.unreadable)}.` : '';
     if (!imported.letters.length && !imported.answers.length) {
-      status.textContent = imported.skipped ? 'All items are already saved. Nothing changed.' : 'This backup is empty.';
+      status.textContent = unreadable ? `Nothing was added.${unreadable}`
+        : imported.skipped ? 'All items are already saved. Nothing changed.' : 'This backup is empty.';
       return;
     }
     const additions = imported.letters.map(({ fileName, text }) => {
@@ -2249,12 +2431,15 @@ async function transferSamples(refs, file = null) {
       blobs: additions.map((item, i) => [item.storageKey, imported.letters[i].blob]),
       json: additions.map(item => [sampleTextKey(item.storageKey), item.text]),
       changeAnswers: imported.answers.length
-        ? existing => [...existing, ...imported.answers.map(item => ({ ...item, id: createJobId() }))]
+        // Undated answers rank by position, so list imported ones before this browser's own.
+        ? existing => [...imported.answers.map(item => ({ ...item, id: createJobId() })), ...existing]
         : undefined
     });
+    protectBankStorage();
     renderUi(refs);
     status.textContent = `Added ${describeSamples(additions.length, imported.answers.length)}.`;
     if (imported.skipped) status.textContent += ` Skipped ${imported.skipped} duplicate${imported.skipped === 1 ? '' : 's'}.`;
+    status.textContent += unreadable;
     if (!state.store.isPersistent) status.textContent += ' Browser storage is unavailable. These items will only last until reload.';
   } catch (error) {
     status.textContent = error.name === 'ConflictError'
@@ -2320,16 +2505,19 @@ async function addSingleJobFromInputs(refs) {
     setStatusBanner(refs, 'Choose which draft to keep in Application Questions before adding your first job.', 'warn');
     return;
   }
+  // Move what is on screen, including text whose last save failed.
+  const movedData = standalone && Object.keys(standalone.data).length
+    ? { ...standalone.data, version: crypto.randomUUID() } : null;
   if (standalone) {
     standalone.moving = true;
     if (standalone.form) standalone.form.inert = true;
   }
   try {
     await persistSessionState({
-      changes: { jobs: [...state.jobs, newJob], selectedJobId: state.selectedJobId || newJob.id },
+      changes: current => ({ jobs: [...current.jobs, newJob], selectedJobId: current.selectedJobId || newJob.id }),
       checks: firstJob ? [questionCheck(null, standalone?.data)] : [],
       remove: firstJob ? [questionKey(null)] : [],
-      json: standalone?.data?.version ? [[questionKey(newJob.id), standalone.data]] : []
+      json: movedData ? [[questionKey(newJob.id), movedData]] : []
     });
   } finally {
     if (standalone) {
@@ -2340,6 +2528,12 @@ async function addSingleJobFromInputs(refs) {
   // Keep standalone answers accessible when the user adds their first posting.
   if (standalone) {
     standalone.id = newJob.id;
+    if (movedData) {
+      standalone.data = movedData;
+      standalone.savedVersion = movedData.version;
+      try { sessionStorage.removeItem(pendingQuestionKey(null)); } catch { /* Storage may be restricted. */ }
+      if (standalone.notice) showQuestionSaveStatus(standalone);
+    }
     questionDrafts.set(newJob.id, standalone);
     questionDrafts.delete(null);
   }
@@ -2388,8 +2582,15 @@ async function clearTailoredApplications(refs) {
   }
 
   if (!confirmQuestionRemoval(state.jobs)) return;
-  const changes = { jobs: [], selectedJobId: null, previewType: 'coverLetter' };
-  await persistSessionState({ changes, ...jobRemovalWrites(state.jobs) });
+  const removed = state.jobs;
+  await persistSessionState({
+    // Keep a job added while this was being confirmed.
+    changes: current => {
+      const jobs = current.jobs.filter(job => !removed.includes(job));
+      return { jobs, selectedJobId: jobs[0]?.id || null, previewType: 'coverLetter' };
+    },
+    ...jobRemovalWrites(removed)
+  });
 
   setStatusBanner(refs, 'Removed all tailored applications.', 'success');
   renderUi(refs);
@@ -2409,10 +2610,13 @@ async function removeTailoredApplicationById(refs, jobId) {
   if (!await flushEditorBeforeAction(refs)) return;
   if (!confirmQuestionRemoval([job])) return;
 
-  const jobs = state.jobs.filter(item => item.id !== normalizedId);
-  const selectedJobId = state.selectedJobId === normalizedId ? jobs[0]?.id || null : state.selectedJobId;
-  const changes = { jobs, selectedJobId };
-  await persistSessionState({ changes, ...jobRemovalWrites([job]) });
+  await persistSessionState({
+    changes: current => {
+      const jobs = current.jobs.filter(item => item.id !== normalizedId);
+      return { jobs, selectedJobId: current.selectedJobId === normalizedId ? jobs[0]?.id || null : current.selectedJobId };
+    },
+    ...jobRemovalWrites([job])
+  });
   setStatusBanner(refs, `Removed application: ${formatJobDisplayName(job)}`, 'success');
   renderUi(refs);
   await renderSelectedPreview(refs);
@@ -2497,12 +2701,11 @@ async function acceptAllPreviewRedlines(refs) {
     // can restore it.
     const backupKey = getAcceptBackupKey(storageKey);
     const updatedBlob = await generateBlobFromZip(zip);
-    const updatedJob = {
-      ...selectedJob,
-      hasAcceptBackup: { ...selectedJob.hasAcceptBackup, [isResumePreview ? 'resume' : 'coverLetter']: true }
-    };
     await persistSessionState({
-      jobUpdates: [updatedJob],
+      jobUpdates: [{
+        id: selectedJob.id,
+        change: job => ({ hasAcceptBackup: { ...job.hasAcceptBackup, [isResumePreview ? 'resume' : 'coverLetter']: true } })
+      }],
       checks, blobs: [[backupKey, sourceBlob], [storageKey, updatedBlob]],
       remove: [draftKeyFor(storageKey)], increment: [`${draftKeyFor(storageKey)}:source-version`]
     });
@@ -2552,12 +2755,11 @@ async function undoAcceptAllRedlines(refs) {
   }
 
   try {
-    const updatedJob = {
-      ...selectedJob,
-      hasAcceptBackup: { ...selectedJob.hasAcceptBackup, [isResumePreview ? 'resume' : 'coverLetter']: false }
-    };
     await persistSessionState({
-      jobUpdates: [updatedJob],
+      jobUpdates: [{
+        id: selectedJob.id,
+        change: job => ({ hasAcceptBackup: { ...job.hasAcceptBackup, [isResumePreview ? 'resume' : 'coverLetter']: false } })
+      }],
       checks, blobs: [[storageKey, backupBlob]], remove: [backupKey, draftKeyFor(storageKey)],
       increment: [`${draftKeyFor(storageKey)}:source-version`]
     });
@@ -2570,12 +2772,17 @@ async function undoAcceptAllRedlines(refs) {
   }
 }
 
-async function persistJobResult(job, coverLetterZip, resumeZip, details, checks) {
+async function persistJobResult(job, coverLetterZip, resumeZip, details, checks, inferred) {
   const blobs = [[job.storage.resultKey, await generateBlobFromZip(coverLetterZip)]];
   if (resumeZip) blobs.push([job.storage.resumeResultKey, await generateBlobFromZip(resumeZip)]);
   const keys = [job.storage.resultKey, job.storage.resumeResultKey];
+  const { company, role, description, ...generated } = job;
   await persistSessionState({
-    jobUpdates: [job],
+    // The user can rename a job mid-run. Inferred names only fill blanks.
+    jobUpdates: [{
+      id: job.id,
+      change: live => ({ ...generated, company: live.company || inferred.company, role: live.role || inferred.role })
+    }],
     checks, blobs, json: [[job.storage.detailsKey, details]],
     remove: [
       ...keys.flatMap(key => [draftKeyFor(key), getAcceptBackupKey(key)]),
@@ -2779,12 +2986,12 @@ async function runJob(job, refs, inputs, progressContext) {
     const resumeAiOutput = resumeResponse.value;
 
     // Prefer cover-letter inferences, then fall back to resume inferences.
-    if (!job.company) {
-      job.company = aiOutput.inferredCompany || resumeAiOutput?.inferredCompany || '';
-    }
-    if (!job.role) {
-      job.role = aiOutput.inferredRole || resumeAiOutput?.inferredRole || '';
-    }
+    const inferred = {
+      company: job.company ? '' : aiOutput.inferredCompany || resumeAiOutput?.inferredCompany || '',
+      role: job.role ? '' : aiOutput.inferredRole || resumeAiOutput?.inferredRole || ''
+    };
+    job.company ||= inferred.company;
+    job.role ||= inferred.role;
 
     const prepareOperations = (rawOperations, paragraphs) => {
       const reconciled = reconcileOperationsWithParagraphs(
@@ -2903,7 +3110,7 @@ async function runJob(job, refs, inputs, progressContext) {
       applyWarnings: job.applyWarnings,
       validationError: job.validationError,
       mode: editMode
-    }, inputs.outputChecks.get(job.id));
+    }, inputs.outputChecks.get(job.id), inferred);
 
     const hasWarnings = getReportableEditWarnings(job).length > 0;
     const statusLevel = job.status === 'partial' || hasWarnings ? 'warn' : 'success';
@@ -2913,7 +3120,7 @@ async function runJob(job, refs, inputs, progressContext) {
     const warningNote = hasWarnings
       ? ' Review the edit notes and tracked changes before exporting.'
       : '';
-    const outcomeMessage = `${JOB_STATUS_LABELS[job.status]}: ${formatJobDisplayName(job)} (${job.coverLetterOperationCount} cover letter + ${job.resumeOperationCount} resume operations).${partialNote}${warningNote}`;
+    const outcomeMessage = `${JOB_STATUS_LABELS[job.status]}: ${formatJobDisplayName(liveJob)} (${job.coverLetterOperationCount} cover letter + ${job.resumeOperationCount} resume operations).${partialNote}${warningNote}`;
     if (state.isRunning) showToast(refs, outcomeMessage, statusLevel, statusLevel === 'warn' ? 3600 : 2600);
     else setStatusBanner(refs, outcomeMessage, statusLevel);
     if (job.status === 'partial') {
@@ -2942,7 +3149,8 @@ async function runJob(job, refs, inputs, progressContext) {
 
 async function runGeneration(refs, { batch = false, job = getSelectedJob() } = {}) {
   if (!sessionReady || state.isRunning || changingDocumentEditing || pendingDocumentMutations > 0) return;
-  const jobs = batch ? state.jobs.filter(item => ['queued', 'retry'].includes(item.status)) : (job ? [job] : []);
+  const jobs = batch ? getQueuedJobs() : (job ? [job] : []);
+  // With nothing queued the button reads Redo All.
   if (batch && jobs.length === 0) {
     jobs.push(...state.jobs.filter(item => ['done', 'partial', 'failed'].includes(item.status)));
   }
@@ -3040,15 +3248,21 @@ async function runDocumentMutation(refs, operation) {
     return;
   }
   pendingDocumentMutations += 1;
+  let finished;
+  documentMutation = new Promise(resolve => { finished = resolve; });
   try {
     refreshControls(refs);
     await setEditorEditingEnabled(refs, false);
     if (!await flushEditorBeforeAction(refs)) return;
     return await operation();
   } catch (error) {
-    setStatusBanner(refs, `Couldn’t save this change: ${error?.message || String(error)}`, 'error');
+    const editorNote = usesWordcraftPreview ? ' Export any open edits through the editor’s File menu first.' : '';
+    setStatusBanner(refs, error?.name === 'ConflictError'
+      ? `This change was not saved, because another tab made changes. Reload this page, then try again.${editorNote}`
+      : `Couldn’t save this change: ${error?.message || String(error)}`, 'error');
   } finally {
     pendingDocumentMutations -= 1;
+    finished();
     await setEditorEditingEnabled(refs, true);
     refreshControls(refs);
   }
@@ -3197,6 +3411,7 @@ function wireDropZone(refs, dropZoneKey, fileInputKey, onFiles) {
 }
 
 async function init() {
+  window.addEventListener('beforeunload', warnAboutUnsavedAnswers);
   const refs = getUiRefs();
   refs.previewQuestionsBtn.disabled = true;
   const tabs = refs.previewQuestionsBtn.parentElement;
@@ -3508,6 +3723,12 @@ async function init() {
         await runDocumentMutation(refs, () => removeTailoredApplicationById(refs, actionJobId));
       }
       if (action === 'retry' && actionJobId) {
+        if (state.isRunning || pendingDocumentMutations || changingDocumentEditing) {
+          // A toast leaves the progress strip in place.
+          showToast(refs, state.isRunning ? 'Wait for generation to finish, then retry.'
+            : 'Wait for the current document action to finish, then retry.', 'warn', 3600);
+          return;
+        }
         if (!await selectPreview(refs, actionJobId)) return;
         const job = state.jobs.find(item => item.id === actionJobId);
         if (job) await runGeneration(refs, { job });
@@ -3551,8 +3772,10 @@ async function init() {
     if (!getStoredWelcomeSeen()) setStoredWelcomeSeen(true);
     setStatusBanner(
       refs,
-      `Restored previous session (${restoredSession.jobCount} job${restoredSession.jobCount === 1 ? '' : 's'}).`,
-      'success'
+      restoredSession.unreadable
+        ? 'Restored previous session, but some documents couldn’t be read. Reload to try again.'
+        : `Restored previous session (${restoredSession.jobCount} job${restoredSession.jobCount === 1 ? '' : 's'}).`,
+      restoredSession.unreadable ? 'warn' : 'success'
     );
     await renderSelectedPreview(refs);
   } else {
