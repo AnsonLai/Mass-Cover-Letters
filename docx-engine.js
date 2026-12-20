@@ -1,4 +1,5 @@
 import { ALLOWED_HIGHLIGHT_COLORS } from './constants.js';
+import { importModule } from './time-limit.js?v=audit-3';
 
 const NS_W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
 const DEFAULT_HIGHLIGHT = 'yellow';
@@ -276,7 +277,7 @@ async function tryImportFirst(urls) {
   let lastError = null;
   for (const url of urls) {
     try {
-      return await import(url);
+      return await importModule(url);
     } catch (error) {
       lastError = error;
     }
@@ -720,7 +721,7 @@ export async function downloadZipAsDocx(docOrZip, outputFileName) {
 
 async function getJsZipCtor() {
   if (globalThis.JSZip) return globalThis.JSZip;
-  const module = await import('https://esm.sh/jszip@3.10.1');
+  const module = await importModule('https://esm.sh/jszip@3.10.1');
   const ctor = module?.default || module?.JSZip || module;
   if (!ctor) throw new Error('Unable to load JSZip');
   globalThis.JSZip = ctor;

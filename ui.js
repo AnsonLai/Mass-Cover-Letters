@@ -134,9 +134,12 @@ export function setDropZoneActive(refs, key, active) {
 }
 
 export function setStatusBanner(refs, message, level = 'info') {
-  refs.statusBanner.textContent = String(message || '');
-  refs.statusBanner.dataset.level = level;
-  refs.statusBanner.hidden = true;
+  // While a run shows its progress here, other messages appear only as toasts.
+  if (!refs.statusBanner.classList.contains('status-progress-strip')) {
+    refs.statusBanner.textContent = String(message || '');
+    refs.statusBanner.dataset.level = level;
+    refs.statusBanner.hidden = true;
+  }
 
   const durationByLevel = {
     info: 1800,
@@ -338,7 +341,9 @@ export function getEditFeedback(job) {
 }
 
 export function renderSelectedJob(refs, job, options = {}) {
-  const editing = Boolean(options?.editing);
+  // Names typed but not saved yet. Present only while this job's form is open.
+  const typed = options?.nameEdits;
+  const editing = Boolean(typed);
   if (!job) {
     refs.selectedJobDisplay.hidden = false;
     refs.jobMetaEditForm.hidden = true;
@@ -360,15 +365,21 @@ export function renderSelectedJob(refs, job, options = {}) {
 
   const failedCount = Number(job.failedOperationCount || 0);
 
-  // Fill the form when it opens. Later renders must not replace what is being typed.
+  // Fill the form when it opens. Later renders must not replace what is being typed,
+  // but a field the user has not touched follows the job. `defaultValue` is what was filled in.
   const openingForm = editing && (refs.jobMetaEditForm.hidden || refs.jobMetaEditForm.dataset.jobId !== job.id);
   refs.editJobMetaBtn.hidden = false;
   refs.selectedJobDisplay.hidden = editing;
   refs.jobMetaEditForm.hidden = !editing;
-  if (openingForm) {
+  if (editing) {
     refs.jobMetaEditForm.dataset.jobId = job.id;
-    refs.editJobCompanyInput.value = String(job.company || '');
-    refs.editJobRoleInput.value = String(job.role || '');
+    for (const [input, name, edit] of [
+      [refs.editJobCompanyInput, job.company, typed.company], [refs.editJobRoleInput, job.role, typed.role]
+    ]) {
+      const untouched = input.value === input.defaultValue && input !== document.activeElement;
+      if (openingForm || untouched) input.value = input.defaultValue = String(name || '');
+      if (openingForm && edit !== undefined) input.value = edit;
+    }
   }
 
   refs.selectedJobTitle.textContent = formatJobDisplayName(job);

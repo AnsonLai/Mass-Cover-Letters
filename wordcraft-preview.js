@@ -1,4 +1,4 @@
-import { createWordcraftSession } from './wordcraft-session.js?v=2026-12-11-atomic';
+import { createWordcraftSession } from './wordcraft-session.js?v=audit-3';
 
 const editors = new WeakMap();
 const REQUIRED_APIS = ['wordcraftLoad', 'wordcraftSnapshot', 'wordcraftAcknowledgeSave', 'wordcraftState'];
@@ -79,9 +79,13 @@ export function createWordcraftAutosaveSchedule({ idleMs = 900, maxWaitMs = 5000
 
 function rpc(editor, method, ...args) {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('The editor did not respond. Your edits are still open; retry saving.')), 30000);
-    Promise.resolve().then(() => editor.frame.contentWindow[method](...args))
-      .then(resolve, reject).finally(() => clearTimeout(timer));
+    const call = Promise.resolve().then(() => editor.frame.contentWindow[method](...args));
+    const timer = setTimeout(() => {
+      // The editor may still carry this out later, for example when a hidden tab is shown again.
+      const error = new Error('The editor did not respond. Your edits are still open; retry saving.');
+      reject(Object.assign(error, { late: call }));
+    }, 30000);
+    call.then(resolve, reject).finally(() => clearTimeout(timer));
   });
 }
 
@@ -90,6 +94,39 @@ async function locked(editor, operation) {
   editor.frame.inert = true;
   try { return await operation(); }
   finally { editor.locks -= 1; editor.frame.inert = editor.locks > 0 || editor.editingDisabled; }
+}
+
+// A load that finishes after its time limit replaces the document the app went back to.
+// Keep the editor locked until then, and put that document back.
+function loadDocument(editor, name, bytes) {
+  const loading = rpc(editor, 'wordcraftLoad', name, bytes);
+  loading.catch(({ late }) => late && locked(editor, async () => {
+    await late;
+    await editor.controller.restore();
+    await observeDocument(editor);
+  }).catch(error => console.warn('[WordCraft late load]', error)));
+  return loading;
+}
+
+// Start watching the document that was just opened.
+async function observeDocument(editor) {
+  editor.pendingLocalEdit = false;
+  editor.pendingLocalEditAt = null;
+  editor.editsAtRisk = false;
+  editor.lastObservedState = await rpc(editor, 'wordcraftState');
+  editor.autosaveSchedule?.reset();
+}
+
+async function returnToDocument(editor) {
+  try {
+    await locked(editor, async () => {
+      if (!await editor.controller.restore()) {
+        if (!confirm('The file open in the editor has unsaved changes. Discard them and return to your application document?')) return;
+        await editor.controller.restore({ discard: true });
+      }
+      await observeDocument(editor);
+    });
+  } catch (error) { console.warn('[WordCraft return]', error); }
 }
 
 function createEditor(host, store, report) {
@@ -112,7 +149,7 @@ function createEditor(host, store, report) {
   const editor = {
     frame, locks: 0, editingDisabled: false, autoSaving: false, controller: null,
     timer: null, autosaveSchedule: null, lastObservedState: null, pendingLocalEdit: false, pendingLocalEditAt: null,
-    beforeUnloadHandler: null, inputHandler: null, inputEventTarget: null,
+    editsAtRisk: false, beforeUnloadHandler: null, inputHandler: null, inputEventTarget: null,
     lastStatus: null, statusErrorSource: null, statusErrorMessage: null,
     lastPollErrorMessage: null, lastLoggedErrorMessage: null
   };
@@ -125,19 +162,24 @@ function createEditor(host, store, report) {
   };
   window.addEventListener('beforeunload', editor.beforeUnloadHandler);
   const onStatus = (status, error, source = 'session') => {
+    if (error?.name === 'ForeignDocumentError') status = 'foreign';
     const errorMessage = error ? error.message || String(error) : null;
     if (status === 'error' && editor.lastStatus === 'error' &&
       editor.statusErrorSource === source && editor.statusErrorMessage === errorMessage) return;
     editor.lastStatus = status;
     editor.statusErrorSource = status === 'error' ? source : null;
     editor.statusErrorMessage = status === 'error' ? errorMessage : null;
-    retry.hidden = status !== 'error';
-    footer.dataset.level = status === 'error' ? 'error' : 'info';
+    retry.hidden = !['error', 'foreign'].includes(status);
+    retry.textContent = status === 'foreign' ? 'Return to application document' : 'Retry saving';
+    footer.dataset.level = retry.hidden ? 'info' : 'error';
     if (status === 'error') {
       console.warn('[WordCraft save]', error);
       note.textContent = error?.name === 'QuotaExceededError'
         ? 'Browser storage is full. Your edits remain open. Save through WordCraft’s File menu, then retry.'
         : `Couldn’t save your edits. Your document remains open. ${error?.message || String(error)}`;
+    } else if (status === 'foreign') {
+      note.textContent = `You opened a different file in the editor. Changes to it aren’t saved here or included in Export.${
+        editor.editsAtRisk ? ' Your last edits before opening it may be missing.' : ''}`;
     } else if (editor.editingDisabled) {
       note.textContent = 'Editing is paused while tailoring.';
     } else if (!store.isPersistent) {
@@ -149,9 +191,11 @@ function createEditor(host, store, report) {
     }
   };
   editor.onStatus = onStatus;
-  retry.onclick = () => flushWordcraftPreview(host).catch(() => {});
+  retry.onclick = () => (editor.lastStatus === 'foreign' ? returnToDocument(editor) : flushWordcraftPreview(host).catch(() => {}));
   editor.ready = (async () => {
-    const response = await fetch('./vendor/wordcraft/index.html', { method: 'HEAD', cache: 'no-store' });
+    const response = await fetch('./vendor/wordcraft/index.html', {
+      method: 'HEAD', cache: 'no-store', signal: AbortSignal.timeout(30000)
+    });
     if (!response.ok) throw new Error('WordCraft build is missing. Run scripts/build-wordcraft.ps1.');
     frame.src = `./vendor/wordcraft/index.html?embed&drafts=${Date.now()}`;
     await new Promise((resolve, reject) => {
@@ -174,7 +218,7 @@ function createEditor(host, store, report) {
       state: () => rpc(editor, 'wordcraftState'),
       snapshot: name => rpc(editor, 'wordcraftSnapshot', name),
       acknowledge: revision => rpc(editor, 'wordcraftAcknowledgeSave', revision),
-      load: (name, bytes) => rpc(editor, 'wordcraftLoad', name, bytes)
+      load: (name, bytes) => loadDocument(editor, name, bytes)
     } });
     editor.inputHandler = event => {
       if (!isPotentialDocumentEdit(event) || !isEditorSurfaceEvent(event, frameDocument) || editor.locks > 0 || editor.editingDisabled) return;
@@ -212,6 +256,11 @@ function createEditor(host, store, report) {
             editor.pendingLocalEdit = false;
             editor.pendingLocalEditAt = null;
           }
+        } else if (binding && editor.locks === 0 && editor.lastStatus !== 'foreign') {
+          editor.editsAtRisk ||= editor.pendingLocalEdit;
+          editor.pendingLocalEdit = false;
+          editor.pendingLocalEditAt = null;
+          editor.onStatus('foreign');
         }
         editor.autosaveSchedule.observe(activeState, now);
         if (editor.autosaveSchedule.due(now) && now >= retryAfter) {
@@ -265,7 +314,8 @@ export function setWordcraftEditingEnabled(host, enabled) {
   if (!editor) return;
   editor.editingDisabled = !enabled;
   editor.frame.inert = editor.locks > 0 || editor.editingDisabled;
-  editor.onStatus('ready');
+  // A failed save or a different file stays visible, with its button, until that is resolved.
+  if (!['error', 'foreign'].includes(editor.lastStatus)) editor.onStatus('ready');
 }
 
 export async function flushWordcraftPreview(host, options = {}) {
@@ -273,6 +323,8 @@ export async function flushWordcraftPreview(host, options = {}) {
   if (!editor) return;
   await editor.ready;
   await locked(editor, () => editor.controller.flush({ settle: true, ...options }));
+  // Nothing was left to save, so an earlier error no longer applies.
+  if (editor.statusErrorSource === 'session') editor.onStatus('ready');
   const state = await rpc(editor, 'wordcraftState');
   editor.lastObservedState = state;
   const binding = editor.controller.getActiveBinding();
@@ -308,10 +360,7 @@ export async function renderWordcraftPreview(blob, host, report, binding, { isCu
     editor.editingDisabled = !canEdit();
     const opened = await editor.controller.open({ ...binding, sourceBlob: blob }, ownsHost);
     if (!opened) return false;
-    editor.pendingLocalEdit = false;
-    editor.pendingLocalEditAt = null;
-    editor.lastObservedState = await rpc(editor, 'wordcraftState');
-    editor.autosaveSchedule?.reset();
+    await observeDocument(editor);
     return ownsHost();
   });
 }

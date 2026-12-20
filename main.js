@@ -16,7 +16,7 @@ import {
   normalizeGeminiModel,
   normalizePromptSettings,
   validateGeminiApiKey
-} from './cover-letter-ai.js?v=bank-fixes';
+} from './cover-letter-ai.js?v=audit-3';
 import {
   acceptAllTrackedChangesInZip,
   applyOperationsInBatches,
@@ -32,23 +32,23 @@ import {
   summarizeOperationFailures,
   summarizeOperationWarnings,
   renderPreviewFromBlob
-} from './docx-engine.js';
+} from './docx-engine.js?v=audit-3';
 import {
   createDocumentStore
-} from './document-store.js?v=2026-12-11-atomic';
-import { fingerprintBlob, readDraftBlob, readDocuments, documentChecks, draftKeyFor } from './wordcraft-drafts.js?v=2026-12-11-atomic';
+} from './document-store.js?v=audit-3';
+import { fingerprintBlob, readDraftBlob, readDraftDocument, readDocuments, documentChecks, draftKeyFor } from './wordcraft-drafts.js?v=2026-12-11-atomic';
 import { createTailoringSourceCache } from './tailoring-source-cache.js';
-import { attachAnswerSave } from './answer-save.js?v=bank-fixes';
+import { attachAnswerSave } from './answer-save.js?v=audit-3';
 import {
   readBankText, createSampleSearch, retrieveJobSamples, normalizedAnswer, sampleTextKey, hasUnfinishedPrompt,
   PROMPT_PATTERN, SAVED_ANSWERS_KEY, olderVersions, isAnswerSaved, saveAnswer, editAnswer, markAnswerChecked
-} from './experience-bank.js?v=bank-fixes';
-import { exportSamples, readSampleBackup } from './sample-backup.js?v=bank-fixes';
-import { questionKey, questionCheck, saveQuestionDraft, questionContext, readQuestionSources } from './question-drafts.js?v=bank-fixes';
+} from './experience-bank.js?v=audit-3';
+import { exportSamples, readSampleBackup } from './sample-backup.js?v=audit-3';
+import { questionKey, questionCheck, questionOwnerCheck, saveQuestionDraft, questionContext, readQuestionSources } from './question-drafts.js?v=audit-3';
 import {
   isTourActive,
   startGuidedTour
-} from './tour.js?v=bank-fixes';
+} from './tour.js?v=audit-3';
 import {
   formatJobDisplayName,
   getReportableEditWarnings,
@@ -65,7 +65,7 @@ import {
   hideProgressStrip,
   setStatusBanner,
   showToast
-} from './ui.js?v=bank-fixes';
+} from './ui.js?v=audit-3';
 
 const AUTHOR_NAME = 'Application Station';
 const RUN_ALL_CONCURRENCY = 2;
@@ -87,6 +87,7 @@ let apiValidationRequest = 0;
 let sessionRevision = null;
 let sessionWriteQueue = Promise.resolve();
 let sessionReady = false;
+let startupFailed = false;
 const tailoringSources = createTailoringSourceCache({
   openDocument: bytes => loadDocxZipFromBlob(new Blob([bytes])),
   extractParagraphs: extractDocumentParagraphs
@@ -151,7 +152,7 @@ function queueWordcraftPreview(operation) {
 }
 
 function getWordcraftModule() {
-  wordcraftPreviewModule ||= import('./wordcraft-preview.js?v=2026-12-11-atomic').catch(error => {
+  wordcraftPreviewModule ||= import('./wordcraft-preview.js?v=audit-3').catch(error => {
     wordcraftPreviewModule = null;
     throw error;
   });
@@ -170,7 +171,8 @@ async function flushEditorBeforeAction(refs, options = {}) {
     return true;
   } catch (error) {
     console.warn('[WordCraft action blocked]', error);
-    setStatusBanner(refs, 'Your edits could not be saved. Retry saving before switching documents or exporting.', 'error');
+    setStatusBanner(refs, error.name === 'ForeignDocumentError' ? error.message
+      : 'Your edits could not be saved. Retry saving before switching documents or exporting.', 'error');
     return false;
   }
 }
@@ -216,7 +218,8 @@ function createAppState() {
       expanded: false,
       completedToastShown: false
     },
-    editingJobMetaId: null,
+    // Open name forms by job ID, with the text typed so far, so selecting another job keeps it.
+    jobNameEdits: new Map(),
     isRunning: false,
     store: null
   };
@@ -647,6 +650,9 @@ function getStoredApiKeyValidation() {
   }
 }
 
+// A validated key that the browser refused to store. It works until the page closes.
+let unstoredValidatedKey = '';
+
 function setStoredApiKeyValidation(apiKey) {
   const fingerprint = getApiKeyFingerprint(apiKey);
   if (!fingerprint) {
@@ -660,11 +666,14 @@ function setStoredApiKeyValidation(apiKey) {
       validatedAt: new Date().toISOString()
     }));
   } catch {
-    // Ignore storage errors.
+    // Storage is blocked or full.
   }
+  unstoredValidatedKey = '';
+  if (!hasValidatedApiKey(apiKey)) unstoredValidatedKey = apiKey.trim();
 }
 
 function clearStoredApiKeyValidation() {
+  unstoredValidatedKey = '';
   try {
     localStorage.removeItem(STORAGE_KEYS.API_KEY_VALIDATION);
   } catch {
@@ -674,7 +683,9 @@ function clearStoredApiKeyValidation() {
 
 function hasValidatedApiKey(apiKey) {
   const fingerprint = getApiKeyFingerprint(apiKey);
-  if (!fingerprint || apiKey.trim() !== getStoredApiKey()) return false;
+  if (!fingerprint) return false;
+  if (apiKey.trim() === unstoredValidatedKey) return true;
+  if (apiKey.trim() !== getStoredApiKey()) return false;
   const stored = getStoredApiKeyValidation();
   return stored.fingerprint === fingerprint;
 }
@@ -1224,6 +1235,10 @@ async function validateApiKeyInput(refs) {
 }
 
 const questionDrafts = new Map();
+// Answers read a job's tailored documents, so a job is either being tailored or being
+// answered, never both. The draft without a job uses the ID null.
+const draftingAnswers = new Set();
+const generatingJobs = new Set();
 const detachedEdits = new Map();
 
 function questionSelectionKey() {
@@ -1244,6 +1259,8 @@ function pendingQuestionKeys() {
   } catch { return []; }
 }
 
+const UNSAVED_DRAFT = 'Could not save this draft. Copy your edits before leaving.';
+
 function updateQuestionDraft(draft, changes) {
   const key = pendingQuestionKey(draft.id);
   // An immediate reload can abort IndexedDB before its version check completes.
@@ -1252,7 +1269,8 @@ function updateQuestionDraft(draft, changes) {
   draft.failedVersions ??= new Set();
   const previous = draft.data.version ?? null;
   draft.pendingVersions.add(previous);
-  const { data, saved } = saveQuestionDraft(state.store, draft.id, draft.data, changes);
+  const { data, saved } = saveQuestionDraft(state.store, draft.id, draft.data, changes,
+    [questionOwnerCheck(draft.id, SESSION_STATE_KEY)]);
   draft.data = data;
   try {
     sessionStorage.setItem(key, JSON.stringify({
@@ -1264,6 +1282,7 @@ function updateQuestionDraft(draft, changes) {
     draft.pendingVersions.delete(previous);
     draft.savedVersion = data.version;
     if (draft.data === data) {
+      draft.unsaved = false;
       try { sessionStorage.removeItem(key); } catch { /* Storage may be restricted. */ }
       showQuestionSaveStatus(draft);
     }
@@ -1273,14 +1292,15 @@ function updateQuestionDraft(draft, changes) {
     if (draft.data !== data) return;
     // This version was never stored. The next save must build on the one that was.
     draft.data = { ...data, version: draft.savedVersion };
-    if (error.name === 'ConflictError' && draft.failedVersions.has(previous)) {
+    if (error.name === 'ConflictError' && !error.reason && draft.failedVersions.has(previous)) {
       // Only our own failed save caused this conflict, so save the latest text again.
       updateQuestionDraft(draft, {});
       return;
     }
-    draft.notice.textContent = error.name === 'ConflictError'
-      ? 'Another tab changed this draft. Copy your edits before reloading.'
-      : 'Could not save this draft. Copy your edits before leaving.';
+    draft.unsaved = true;
+    draft.notice.textContent = error.reason === 'owner'
+      ? `${draft.id === null ? 'A job was added' : 'This job was removed'} in another tab, so this draft isn’t saved. Copy your text, then reload.`
+      : error.name === 'ConflictError' ? 'Another tab changed this draft. Copy your edits before reloading.' : UNSAVED_DRAFT;
   });
 }
 
@@ -1313,10 +1333,18 @@ async function restoreQuestionDrafts() {
       continue;
     }
     if (canApply) {
-      await state.store.atomicUpdate({
-        checks: [questionCheck(id, data), { key: SESSION_STATE_KEY, field: 'revision', expected: sessionRevision }],
-        json: [[questionKey(id), pending.data]]
-      });
+      try {
+        await state.store.atomicUpdate({
+          checks: [questionCheck(id, data), { key: SESSION_STATE_KEY, field: 'revision', expected: sessionRevision }],
+          json: [[questionKey(id), pending.data]]
+        });
+      } catch (error) {
+        if (error.name === 'ConflictError') throw error;
+        // Storage still refuses the text. Open it as an unsaved draft, and keep this tab's copy.
+        const version = data?.version ?? null;
+        questionDrafts.set(id, { id, data: { ...pending.data, version }, recovery: null, savedVersion: version, unsaved: true });
+        continue;
+      }
       data = pending.data;
     }
     // A conflicting version belongs to a different edit. Keep both until the
@@ -1341,7 +1369,7 @@ async function restoreQuestionDrafts() {
 function showQuestionSaveStatus(draft) {
   draft.notice.textContent = !state.store.isPersistent
     ? 'Browser storage unavailable. Copy your work before leaving.'
-    : hasQuestions(draft) ? 'Draft saved in this browser.' : '';
+    : draft.unsaved ? UNSAVED_DRAFT : hasQuestions(draft) ? 'Draft saved in this browser.' : '';
 }
 
 // A non-interactive backdrop highlights prompts without altering the textarea's
@@ -1415,10 +1443,14 @@ function protectBankStorage() {
 
 // Text being edited in the bank, by answer ID. Kept here so redrawing the list cannot lose it.
 const savedAnswerEdits = new Map();
-function warnAboutUnsavedAnswers(event) {
-  const unsaved = state.savedAnswers.some(item => savedAnswerEdits.has(item.id)
+const savingAnswers = new Set();
+
+function warnBeforeLeaving(event) {
+  const unsavedEdit = state.savedAnswers.some(item => savedAnswerEdits.has(item.id)
     && savedAnswerEdits.get(item.id).trim() !== item.answer.trim());
-  if (unsaved) event.preventDefault();
+  const unsavedDraft = [...questionDrafts.values()].some(draft => draft.unsaved
+    || (!state.store.isPersistent && hasQuestions(draft)));
+  if (state.isRunning || draftingAnswers.size || unsavedEdit || unsavedDraft) event.preventDefault();
 }
 
 function renderSavedAnswers(refs) {
@@ -1442,16 +1474,27 @@ function renderSavedAnswers(refs) {
   list.replaceChildren(...state.savedAnswers.map((item, index) => {
     const row = document.createElement('li');
     const focusRow = () => (list.children[index] || list.lastElementChild)?.querySelector('button') || refs.samplesDropZone;
-    const change = async (button, changeAnswers, done, failed) => {
-      button.disabled = true;
+    // Text typed or a button pressed during a save would be lost with the old row.
+    const lock = () => {
+      for (const button of row.querySelectorAll('button')) button.disabled = true;
+      for (const field of row.querySelectorAll('textarea')) field.readOnly = true;
+    };
+    const change = async (changeAnswers, done, failed) => {
+      savingAnswers.add(item.id);
+      lock();
       try {
         await persistSessionState({ changeAnswers });
+        savingAnswers.delete(item.id);
         savedAnswerEdits.delete(item.id);
         renderUi(refs);
         focusRow().focus();
         showToast(refs, done, 'success');
       } catch (error) {
-        button.disabled = false;
+        savingAnswers.delete(item.id);
+        // Another save may have redrawn the list, so unlock whichever row is showing.
+        panel.dataset.version = '';
+        renderSavedAnswers(refs);
+        focusRow().focus();
         showToast(refs, error.name === 'ConflictError' || !state.savedAnswers.some(entry => entry.id === item.id)
           ? 'Another tab made changes. Copy any edits, then reload.' : failed, 'error');
       }
@@ -1475,7 +1518,7 @@ function renderSavedAnswers(refs) {
         const save = makeButton('Save changes', `Save changes to the answer for ${item.question}`, () => {
           const answer = field.value.trim();
           if (answer === item.answer.trim()) return closeEditor();
-          change(save, items => editAnswer(items, item.id, answer), 'Saved answer updated.', 'Could not save your changes. Please try again.');
+          change(items => editAnswer(items, item.id, answer), 'Saved answer updated.', 'Could not save your changes. Please try again.');
         });
         const update = () => {
           savedAnswerEdits.set(item.id, field.value);
@@ -1508,17 +1551,18 @@ function renderSavedAnswers(refs) {
       }));
       if (item.unreviewed) {
         const checked = makeButton('Mark as checked', `Mark the answer for ${item.question} as checked`, () =>
-          change(checked, items => markAnswerChecked(items, item.id), 'Answer marked as checked.', 'Could not update the saved answer.'));
+          change(items => markAnswerChecked(items, item.id), 'Answer marked as checked.', 'Could not update the saved answer.'));
         actions.append(checked);
       }
       const remove = makeButton('Remove answer', `Remove saved answer for ${item.question}`, () => {
         if (!confirm('Remove this answer from future applications? Your draft will stay unchanged.')) return;
-        change(remove, items => items.filter(entry => entry.id !== item.id), 'Saved answer removed.', 'Could not remove the saved answer.');
+        change(items => items.filter(entry => entry.id !== item.id), 'Saved answer removed.', 'Could not remove the saved answer.');
       });
       actions.append(remove);
       row.append(actions);
     };
     show();
+    if (savingAnswers.has(item.id)) lock();
     return row;
   }));
 }
@@ -1701,6 +1745,10 @@ async function draftAnswers(refs, draft) {
     status.textContent = 'Wait for the current document or job change to finish.';
     return;
   }
+  if (generatingJobs.has(id)) {
+    status.textContent = 'This job is being tailored. Generate answers when it finishes, so they can use the new documents.';
+    return;
+  }
   if (!questions.length) {
     status.textContent = 'Enter a question first.';
     return;
@@ -1744,6 +1792,7 @@ async function draftAnswers(refs, draft) {
       if (result) return result.value;
     }
   };
+  draftingAnswers.add(id);
   button.disabled = input.readOnly = true;
   results.inert = true;
   status.textContent = 'Drafting answers…';
@@ -1782,6 +1831,7 @@ async function draftAnswers(refs, draft) {
     }
     draft.data = data;
     draft.savedVersion = data.version;
+    draft.unsaved = false;
     // An earlier failed save may have left a recovery copy that this replaces.
     try { sessionStorage.removeItem(pendingQuestionKey(id)); } catch { /* Storage may be restricted. */ }
     renderAnswerFields(draft);
@@ -1791,6 +1841,7 @@ async function draftAnswers(refs, draft) {
       ? 'Your documents or draft changed. Copy any unsaved edits and reload before trying again.'
       : error.message || 'Unable to draft answers. Try again.';
   } finally {
+    draftingAnswers.delete(id);
     results.inert = button.disabled = input.readOnly = false;
   }
 }
@@ -1811,7 +1862,7 @@ function renderUi(refs) {
     } catch { /* Selection is optional. Drafts are saved separately. */ }
   }
   const sourceCount = Number(hasBaseDocument()) + Number(hasResumeDocument()) + state.sampleDocuments.length + state.savedAnswers.length;
-  renderSelectedJob(refs, selectedJob, { editing: state.editingJobMetaId === selectedJob?.id, questions, sourceCount });
+  renderSelectedJob(refs, selectedJob, { nameEdits: state.jobNameEdits.get(selectedJob?.id), questions, sourceCount });
   refs.questionSetupBtn.textContent = sourceCount ? `Sources (${sourceCount}) and jobs` : 'Upload documents or add a job';
   setPreviewModeChip(refs, selectedJob);
   setPreviewTypeButtons(refs, state.previewType);
@@ -1820,6 +1871,9 @@ function renderUi(refs) {
       questionDrafts.delete(id);
       try { sessionStorage.removeItem(pendingQuestionKey(id)); } catch { /* Storage may be restricted. */ }
     }
+  }
+  for (const id of state.jobNameEdits.keys()) {
+    if (!state.jobs.some(job => job.id === id)) state.jobNameEdits.delete(id);
   }
   if (state.previewType === 'questions') renderQuestionForm(refs, selectedJob);
 
@@ -1921,7 +1975,7 @@ function queueSessionWrite(operation) {
 async function persistSessionState({ changes = {}, jobUpdates = [], checks = [], blobs = [], json = [], remove = [], increment = [], clear = false, changeAnswers } = {}) {
   if (!state.store) return;
   // Until restore finishes, a snapshot would omit files that are still loading.
-  if (!sessionReady) throw new Error('Your saved applications haven’t finished loading. Wait a moment, or reload this page.');
+  if (!sessionReady && !clear) throw new Error('Your saved applications haven’t finished loading. Wait a moment, or reload this page.');
   return queueSessionWrite(async () => {
     if (typeof changes === 'function') changes = changes(state);
     // Apply rapid saves against the last committed set, not a stale click-time copy.
@@ -1942,7 +1996,8 @@ async function persistSessionState({ changes = {}, jobUpdates = [], checks = [],
     const snapshot = createSessionSnapshot(current);
     snapshot.revision = crypto.randomUUID();
     await state.store.atomicUpdate({
-      checks: [{ key: SESSION_STATE_KEY, field: 'revision', expected: sessionRevision }, ...checks],
+      // Clearing must still work when the saved session could not be read.
+      checks: startupFailed ? checks : [{ key: SESSION_STATE_KEY, field: 'revision', expected: sessionRevision }, ...checks],
       blobs, json: [...json, [SESSION_STATE_KEY, snapshot]], remove, increment, clear
     });
     sessionRevision = snapshot.revision;
@@ -2130,7 +2185,15 @@ function createPreviewEmptyState(refs, isResumePreview) {
   return empty;
 }
 
+// The document is already saved when a change or run redraws it. The standard preview
+// may have to download its library, so do not keep the app locked for that.
 async function renderSelectedPreview(refs) {
+  const drawing = drawSelectedPreview(refs);
+  if (usesWordcraftPreview || !(state.isRunning || pendingDocumentMutations)) return drawing;
+  drawing.catch(error => console.warn('[Preview]', error));
+}
+
+async function drawSelectedPreview(refs) {
   const previewVersion = ++selectedPreviewVersion;
   const selectedJob = getSelectedJob();
   const previewType = state.previewType;
@@ -2235,24 +2298,29 @@ async function renderSelectedPreview(refs) {
 async function saveSelectedJobMetadata(refs) {
   const selectedJob = getSelectedJob();
   if (!selectedJob) return;
-  const names = { company: refs.editJobCompanyInput.value.trim(), role: refs.editJobRoleInput.value.trim() };
+  // Generation can fill in a blank name while this form is open. Save only what the user changed.
+  const names = {};
+  for (const [name, input] of [['company', refs.editJobCompanyInput], ['role', refs.editJobRoleInput]]) {
+    if (input.value !== input.defaultValue) names[name] = input.value.trim();
+  }
   await persistSessionState({ jobUpdates: [{ id: selectedJob.id, change: () => names }] });
-  state.editingJobMetaId = null;
+  state.jobNameEdits.delete(selectedJob.id);
   renderUi(refs);
 }
 
 function cancelSelectedJobMetadataEdit(refs) {
-  state.editingJobMetaId = null;
+  state.jobNameEdits.delete(getSelectedJob()?.id);
   renderUi(refs);
 }
 
 async function clearAllData() {
-  const bank = state.sampleDocuments.length || state.savedAnswers.length
+  const bank = startupFailed
+    ? '\n\nYour saved data couldn’t be loaded. This also deletes your Experience Bank.'
+    : state.sampleDocuments.length || state.savedAnswers.length
     ? `\n\nThis also deletes your Experience Bank: ${describeSamples(state.sampleDocuments.length, state.savedAnswers.length)}. To keep it, cancel and choose Export backup first.`
     : '';
   if (!confirm(`Clear all saved documents, jobs, settings, and API key from this browser?${bank}`)) return;
   const empty = createAppState();
-  savedAnswerEdits.clear();
   await persistSessionState({
     clear: true,
     changes: {
@@ -2263,6 +2331,9 @@ async function clearAllData() {
       job.storage.resultKey, job.storage.resumeResultKey
     ])].map(key => `${draftKeyFor(key)}:source-version`)
   });
+  // Everything was just cleared on purpose, so nothing is left to warn about.
+  savedAnswerEdits.clear();
+  window.removeEventListener('beforeunload', warnBeforeLeaving);
   apiValidationRequest += 1;
   state.isValidatingApiKey = false;
   const testStore = document.documentElement.dataset.documentStore;
@@ -2454,7 +2525,7 @@ async function transferSamples(refs, file = null) {
 function renderBankFiles(refs) {
   const files = state.sampleDocuments;
   const panel = refs.bankFiles;
-  const version = files.map(file => file.id).join(',');
+  const version = files.map(file => `${file.id}${file.unreadable ? '!' : ''}`).join(',');
   if (panel.dataset.version === version) return;
   panel.dataset.version = version;
   panel.hidden = !files.length;
@@ -2469,7 +2540,7 @@ function renderBankFiles(refs) {
     remove.textContent = 'Remove';
     remove.setAttribute('aria-label', `Remove ${file.fileName}`);
     remove.addEventListener('click', () => runDocumentMutation(refs, () => removeBankFiles(refs, file)));
-    row.append(file.fileName, remove);
+    row.append(`${file.fileName}${file.unreadable ? UNREADABLE_NOTE : ''}`, remove);
     return row;
   }));
 }
@@ -2505,6 +2576,10 @@ async function addSingleJobFromInputs(refs) {
     setStatusBanner(refs, 'Choose which draft to keep in Application Questions before adding your first job.', 'warn');
     return;
   }
+  if (firstJob && draftingAnswers.has(null)) {
+    setStatusBanner(refs, 'Answers are still being drafted. Add this job when they finish.', 'warn');
+    return;
+  }
   // Move what is on screen, including text whose last save failed.
   const movedData = standalone && Object.keys(standalone.data).length
     ? { ...standalone.data, version: crypto.randomUUID() } : null;
@@ -2531,6 +2606,7 @@ async function addSingleJobFromInputs(refs) {
     if (movedData) {
       standalone.data = movedData;
       standalone.savedVersion = movedData.version;
+      standalone.unsaved = false;
       try { sessionStorage.removeItem(pendingQuestionKey(null)); } catch { /* Storage may be restricted. */ }
       if (standalone.notice) showQuestionSaveStatus(standalone);
     }
@@ -2753,6 +2829,9 @@ async function undoAcceptAllRedlines(refs) {
     setStatusBanner(refs, 'No tracked-changes backup is available to restore.', 'warn');
     return;
   }
+  const accepted = await readDraftDocument(state.store, storageKey);
+  if (accepted.blob !== accepted.sourceBlob
+      && !confirm('Undo Accept will also delete the edits you made after accepting. This can’t be undone. Continue?')) return;
 
   try {
     await persistSessionState({
@@ -3165,6 +3244,11 @@ async function runGeneration(refs, { batch = false, job = getSelectedJob() } = {
     if (/API key/i.test(preconditionError)) openSettingsModal(refs);
     return;
   }
+  const answering = jobs.find(item => draftingAnswers.has(item.id));
+  if (answering) {
+    setStatusBanner(refs, `Answers for ${formatJobDisplayName(answering)} are still being drafted. Generate when they finish.`, 'warn');
+    return;
+  }
 
   const inputs = {
     apiKey: refs.apiKeyInput.value.trim(),
@@ -3175,6 +3259,7 @@ async function runGeneration(refs, { batch = false, job = getSelectedJob() } = {
     searchSamples: sampleSearch(state.sampleDocuments, state.savedAnswers)
   };
   state.isRunning = true;
+  for (const { id } of jobs) generatingJobs.add(id);
   try {
     refreshControls(refs);
     await setEditorEditingEnabled(refs, false);
@@ -3182,10 +3267,8 @@ async function runGeneration(refs, { batch = false, job = getSelectedJob() } = {
     inputs.outputChecks = new Map(await Promise.all(jobs.map(async item => [
       item.id, await documentChecks(state.store, [item.storage.resultKey, item.storage.resumeResultKey])
     ])));
-    const { documents, json } = await readDocuments(state.store, [BASE_SOURCE_KEY, RESUME_SOURCE_KEY], [SESSION_STATE_KEY]);
-    if ((json[SESSION_STATE_KEY]?.revision ?? null) !== sessionRevision) {
-      throw new Error('Saved sources or jobs changed in another tab. Reload before generating.');
-    }
+    const documents = await readCurrentDocuments([BASE_SOURCE_KEY, RESUME_SOURCE_KEY],
+      'Saved sources or jobs changed in another tab. Reload before generating.');
     inputs.baseBlob = documents[BASE_SOURCE_KEY].blob;
     inputs.resumeBlob = documents[RESUME_SOURCE_KEY].blob;
     if (!inputs.baseBlob) {
@@ -3211,6 +3294,7 @@ async function runGeneration(refs, { batch = false, job = getSelectedJob() } = {
         const nextJob = jobs[nextIndex++];
         if (!state.selectedJobId) state.selectedJobId = nextJob.id;
         await runJob(nextJob, refs, inputs, progressContext);
+        generatingJobs.delete(nextJob.id);
         completedJobs += 1;
         showProgressStrip(refs, {
           label: `Tailoring ${completedJobs} of ${jobs.length} complete`,
@@ -3236,6 +3320,7 @@ async function runGeneration(refs, { batch = false, job = getSelectedJob() } = {
       await setEditorEditingEnabled(refs, true);
     } finally {
       state.isRunning = false;
+      generatingJobs.clear();
       hideProgressStrip(refs);
       renderUi(refs);
     }
@@ -3244,7 +3329,8 @@ async function runGeneration(refs, { batch = false, job = getSelectedJob() } = {
 
 async function runDocumentMutation(refs, operation) {
   if (!sessionReady || state.isRunning || pendingDocumentMutations || changingDocumentEditing) {
-    setStatusBanner(refs, 'Wait for the current document action to finish.', 'warn');
+    setStatusBanner(refs, startupFailed ? 'Your saved applications couldn’t be loaded. Reload this page and try again.'
+      : 'Wait for the current document action to finish.', 'warn');
     return;
   }
   pendingDocumentMutations += 1;
@@ -3350,13 +3436,18 @@ async function downloadAllJobs(refs) {
   }
 }
 
-async function readExportDocuments(jobs) {
-  const { documents, json } = await readDocuments(state.store,
-    jobs.flatMap(job => [job.storage.resultKey, job.storage.resumeResultKey]), [SESSION_STATE_KEY]);
-  if ((json[SESSION_STATE_KEY]?.revision ?? null) !== sessionRevision) {
-    throw new Error('Saved applications changed in another tab. Reload before exporting.');
-  }
-  return documents;
+function readExportDocuments(jobs) {
+  return readCurrentDocuments(jobs.flatMap(job => [job.storage.resultKey, job.storage.resumeResultKey]),
+    'Saved applications changed in another tab. Reload before exporting.');
+}
+
+// Reading in the session queue means a save from this tab cannot land before the comparison.
+function readCurrentDocuments(keys, conflictMessage) {
+  return queueSessionWrite(async () => {
+    const { documents, json } = await readDocuments(state.store, keys, [SESSION_STATE_KEY]);
+    if ((json[SESSION_STATE_KEY]?.revision ?? null) !== sessionRevision) throw new Error(conflictMessage);
+    return documents;
+  });
 }
 
 function wireDropZone(refs, dropZoneKey, fileInputKey, onFiles) {
@@ -3411,7 +3502,7 @@ function wireDropZone(refs, dropZoneKey, fileInputKey, onFiles) {
 }
 
 async function init() {
-  window.addEventListener('beforeunload', warnAboutUnsavedAnswers);
+  window.addEventListener('beforeunload', warnBeforeLeaving);
   const refs = getUiRefs();
   refs.previewQuestionsBtn.disabled = true;
   const tabs = refs.previewQuestionsBtn.parentElement;
@@ -3448,8 +3539,8 @@ async function init() {
     if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button !== 0) return;
     event.preventDefault();
     if (versionLink.getAttribute('aria-busy') === 'true') return;
-    if (state.isRunning) {
-      setStatusBanner(refs, 'Please wait for tailoring to finish before switching versions.', 'info');
+    if (state.isRunning || draftingAnswers.size) {
+      setStatusBanner(refs, `Please wait for ${state.isRunning ? 'tailoring' : 'your answers'} to finish before switching versions.`, 'info');
       return;
     }
     versionLink.setAttribute('aria-busy', 'true');
@@ -3506,7 +3597,10 @@ async function init() {
     openOnboardingModal(refs);
   });
   refs.clearAllDataBtn.addEventListener('click', () => {
-    runDocumentMutation(refs, clearAllData);
+    if (!startupFailed) return runDocumentMutation(refs, clearAllData);
+    clearAllData().catch(error => {
+      setStatusBanner(refs, `Couldn’t clear your data: ${error?.message || String(error)}`, 'error');
+    });
   });
   refs.welcomeTourBtn.addEventListener('click', () => {
     setStoredWelcomeSeen(true);
@@ -3559,10 +3653,16 @@ async function init() {
   refs.editJobMetaBtn.addEventListener('click', () => {
     const selectedJob = getSelectedJob();
     if (!selectedJob) return;
-    state.editingJobMetaId = selectedJob.id;
+    state.jobNameEdits.set(selectedJob.id, {});
     renderUi(refs);
     refs.editJobCompanyInput.focus();
   });
+  for (const [name, input] of [['company', refs.editJobCompanyInput], ['role', refs.editJobRoleInput]]) {
+    input.addEventListener('input', () => {
+      const edits = state.jobNameEdits.get(refs.jobMetaEditForm.dataset.jobId);
+      if (edits) edits[name] = input.value;
+    });
+  }
   refs.jobMetaEditForm.addEventListener('submit', async event => {
     event.preventDefault();
     try { await saveSelectedJobMetadata(refs); }
@@ -3622,12 +3722,14 @@ async function init() {
     state.isValidatingApiKey = false;
     clearStoredApiKeyValidation();
     setStoredApiKey(apiKey);
+    const stored = getStoredApiKey() === apiKey;
     setStatusBanner(
       refs,
-      apiKey
-        ? 'API key saved locally in this browser. Validating now...'
-        : 'API key removed from local browser storage.',
-      'success'
+      !stored ? 'Your browser blocked saving this key, so you’ll need to enter it again next time.'
+        : apiKey
+          ? 'API key saved locally in this browser. Validating now...'
+          : 'API key removed from local browser storage.',
+      stored ? 'success' : 'warn'
     );
     renderUi(refs);
     if (apiKey) {
@@ -3763,6 +3865,7 @@ async function init() {
     sessionReady = true;
     refs.previewQuestionsBtn.disabled = false;
   } catch (error) {
+    startupFailed = true;
     setStatusBanner(refs, `Couldn’t load saved applications: ${error?.message || String(error)}`, 'error');
     refreshControls(refs);
     return;

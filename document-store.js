@@ -18,13 +18,16 @@ const DB_VERSION = 1;
 const BLOBS_STORE = 'blobs';
 const JSON_STORE = 'json';
 
-function checkValue(value, check) {
-  return check.field ? value?.[check.field] ?? null : value ?? null;
+// A check compares a stored value, or one of its fields, or runs `test` on it.
+function checkPasses(value, check) {
+  if (check.test) return check.test(value ?? null);
+  return (check.field ? value?.[check.field] ?? null : value ?? null) === check.expected;
 }
 
-function conflictError() {
+function conflictError(check) {
   const error = new Error('Saved data changed in another tab. Export any open edits through the editor’s File menu, then reload this page.');
   error.name = 'ConflictError';
+  error.reason = check.reason;
   return error;
 }
 
@@ -43,7 +46,7 @@ function createMemoryStore() {
     async atomicUpdate({ checks = [], blobs = [], json = [], remove = [], increment = [], clear = false }) {
       for (const check of checks) {
         const values = check.store === 'blobs' ? blobMap : jsonMap;
-        if (checkValue(values.get(check.key), check) !== check.expected) throw conflictError();
+        if (!checkPasses(values.get(check.key), check)) throw conflictError(check);
       }
       // Clone and validate everything before publishing any of the changes.
       const nextBlobs = clear ? new Map() : new Map(blobMap);
@@ -171,7 +174,7 @@ function createIndexedDbStore(db) {
       const write = () => {
         try {
           checks.forEach((check, index) => {
-            if (checkValue(requests[index].result, check) !== check.expected) throw conflictError();
+            if (!checkPasses(requests[index].result, check)) throw conflictError(check);
           });
           if (clear) {
             tx.objectStore(BLOBS_STORE).clear();

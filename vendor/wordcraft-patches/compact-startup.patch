@@ -1,86 +1,145 @@
+diff --git a/apps/wordcraft-web/src/prefs.rs b/apps/wordcraft-web/src/prefs.rs
+index bdf68c9..462debd 100644
+--- a/apps/wordcraft-web/src/prefs.rs
++++ b/apps/wordcraft-web/src/prefs.rs
+@@ -25,6 +25,44 @@ pub fn open() -> (SharedSettings<Prefs>, craft::settings::LoadReport) {
+     (SharedSettings::new(store), report)
+ }
+ 
++/// Opens default settings that last as long as the page, for an embedding page that owns its own
++/// preferences: nothing is read from the browser's storage and nothing is written to it.
++#[cfg(target_arch = "wasm32")]
++pub fn open_unsaved() -> (SharedSettings<Prefs>, craft::settings::LoadReport) {
++    use craft::settings::{Location, OpenOptions, SettingsStore};
++
++    let options = OpenOptions::new(Location::Dir("wordcraft".into())).files(std::sync::Arc::new(UnsavedFiles));
++    let (store, report) = SettingsStore::open_with(options);
++    (SharedSettings::new(store), report)
++}
++
++/// Settings files that hold nothing and accept every write.
++#[cfg(target_arch = "wasm32")]
++struct UnsavedFiles;
++
++#[cfg(target_arch = "wasm32")]
++impl craft::settings::SettingsFiles for UnsavedFiles {
++    fn read_bytes(&self, _path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
++        Ok(None)
++    }
++
++    fn write(&self, _path: &std::path::Path, _text: &str) -> std::io::Result<()> {
++        Ok(())
++    }
++
++    fn move_aside(&self, path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
++        Ok(path.to_path_buf())
++    }
++
++    fn write_backup(&self, _path: &std::path::Path, _text: &str) -> std::io::Result<()> {
++        Ok(())
++    }
++
++    fn check_writable(&self, _dir: &std::path::Path) -> std::io::Result<()> {
++        Ok(())
++    }
++}
++
+ /// A host page's name for the user (`?author=`) and the user's own. The session signs with the
+ /// host's name, but the store keeps the user's own, which a visit outside the host would restore.
+ pub struct HostAuthor {
 diff --git a/apps/wordcraft-web/src/web.rs b/apps/wordcraft-web/src/web.rs
-index fb808de..3b24d82 100644
+index e7a3f04..4c0ca52 100644
 --- a/apps/wordcraft-web/src/web.rs
 +++ b/apps/wordcraft-web/src/web.rs
-@@ -2,8 +2,10 @@
- //! web runner.
+@@ -2,6 +2,7 @@
+ //! unsaved-changes guard and the eframe web runner.
  
  use std::cell::{Cell, RefCell};
 +use std::collections::BTreeMap;
  use std::rc::Rc;
+ use std::sync::Arc;
  
+@@ -16,6 +17,7 @@ use craft::settings::SharedSettings;
+ use craft::ui::InstallSpec;
+ use craft::ui::shell::embed;
+ use craft::window::system::NoWindows;
 +use serde_json::json;
  use wasm_bindgen::JsCast as _;
  use wordcraft_engine::Session;
- use wordcraft_ui_egui::async_saves::{AsyncSaves, SaveOutcome};
-@@ -34,10 +36,12 @@ pub fn start() {
+ use wordcraft_ui_egui::prefs::Prefs;
+@@ -42,6 +44,8 @@ pub fn start() {
          // in instead: it runs WordCraft in its own document and talks over DOM `CustomEvent`s
          // on the canvas (`host`). The host guards leaving the page, so this one doesn't.
          let bridge = crate::host::Bridge::detect(&canvas);
++        // `?embed`: Application Station frames the editor, opens documents in it and saves what it holds.
 +        let embed = query().contains("embed");
          let app_bridge = bridge.clone();
          let dirty = Rc::new(Cell::new(false));
-         let saves = AsyncSaves::default();
-         if bridge.is_none()
-+            && !embed
-             && let Err(e) = guard_unload(dirty.clone(), saves.clone())
-         {
-             log::error!("no unsaved-changes guard: {e}");
-@@ -60,6 +64,7 @@ pub fn start() {
-                     font_store::load_all(cc.egui_ctx.clone());
-                     let inbox: Inbox = Inbox::default();
-                     let pasted: Inbox = Inbox::default();
-+                    let bridge_queue: BridgeQueue = Default::default();
-                     if let Err(e) = listen_for_pasted_pictures(pasted.clone(), cc.egui_ctx.clone()) {
-                         log::error!("pasting pictures is unavailable: {e}");
+         let mut options = eframe::WebOptions::default();
+@@ -79,7 +83,7 @@ pub fn start() {
+                     let region = wordcraft_ui_egui::i18n::system_region();
+ 
+                     // The stored interface language picks the fonts' script coverage, so the settings open first.
+-                    let (settings, report) = crate::prefs::open();
++                    let (settings, report) = if embed { crate::prefs::open_unsaved() } else { crate::prefs::open() };
+                     if report.has_problems() {
+                         log::warn!("preferences: {report:?}");
                      }
-@@ -83,16 +88,18 @@ pub fn start() {
+@@ -95,6 +99,7 @@ pub fn start() {
+                     // Files: the browser's pickers and downloads; a host page stores what is saved instead.
+                     let browser = Arc::new(BrowserFiles::new(waker(&ctx)));
+                     if app_bridge.is_none()
++                        && !embed
+                         && let Err(e) = guard_unload(dirty.clone(), browser.clone())
+                     {
+                         log::error!("no unsaved-changes guard: {e}");
+@@ -129,7 +134,10 @@ pub fn start() {
+                     let mut app =
+                         WordApp::new(session, services).with_host(host).with_settings(settings.clone()).with_control(ControlChannel::new(requests));
                      app.autosave = false;
-                     // Preferences from an earlier visit (#2132), as the desktop app reads `ui.json`.
-                     let stored = stored_prefs();
--                    crate::prefs::restore(&mut app, stored.as_deref());
+-                    app.tell_about_font_downloads();
++                    // The notice is kept per document, so an embedding page would show it on every load.
 +                    if !embed {
-+                        crate::prefs::restore(&mut app, stored.as_deref());
++                        app.tell_about_font_downloads();
 +                    }
-                     // A region chosen in File › Options replaces the browser's for the first blank
-                     // document too (#838).
--                    if !sample && app.session.prefs.region.is_some() {
-+                    if !sample && !embed && app.session.prefs.region.is_some() {
-                         let doc = app.session.blank_document();
+                     // The first blank document, like every other: the Normal template's formatting
+                     // (#4237), on the paper of the region chosen in File › Options, else the
+                     // browser's (#838).
+@@ -138,7 +146,7 @@ pub fn start() {
                          app.session.set_document(doc);
                      }
-                     let mut prefs = crate::prefs::PrefsSync::new(stored);
                      // No document to show: start on File › Home, as the desktop app does (#766).
 -                    if !sample {
 +                    if !sample && !embed {
                          app.start_screen();
                      }
                      // The host's name for the user signs this visit's work, but isn't stored as the
-@@ -104,7 +111,17 @@ pub fn start() {
-                         crate::host::Bridge::set_author(&mut app, &author);
-                         prefs.keep_own_author(&app.session.author, &own);
+@@ -151,7 +159,18 @@ pub fn start() {
+                         crate::host::Bridge::set_author(&mut app, &name);
+                         author = crate::prefs::HostAuthor::new(&app.session.author, &own);
                      }
--                    Ok(Box::new(WebShell { app, inbox, messages, prefs }))
+-                    Ok(Box::new(WebShell { app, sender, messages, settings, author }))
++                    let embed_queue = BridgeQueue::default();
 +                    if embed {
 +                        app.ui.backstage = false;
 +                        app.ui.ribbon_collapsed = true;
 +                        app.ui.show_discord = false;
 +                        app.session.initials = "QU".into();
 +                        app.session.view.ruler = false;
-+                        if let Err(e) = install_bridge(bridge_queue.clone(), cc.egui_ctx.clone()) {
++                        if let Err(e) = install_bridge(embed_queue.clone(), ctx.clone()) {
 +                            log::error!("couldn't install export bridge: {e}");
 +                        }
 +                    }
-+                    Ok(Box::new(WebShell { app, inbox, messages, prefs, embed, bridge: bridge_queue, snapshots: BTreeMap::new() }))
++                    Ok(Box::new(WebShell { app, sender, messages, settings, author, bridge: embed_queue, snapshots: BTreeMap::new() }))
                  }),
              )
              .await;
-@@ -139,6 +156,169 @@ struct WebShell {
-     inbox: Inbox,
-     messages: Rc<RefCell<Vec<String>>>,
-     prefs: crate::prefs::PrefsSync,
-+    embed: bool,
+@@ -201,6 +220,169 @@ struct WebShell {
+     settings: SharedSettings<Prefs>,
+     /// Set when a host page named the user: its name is not kept in the stored preferences.
+     author: Option<crate::prefs::HostAuthor>,
 +    bridge: BridgeQueue,
++    /// The document each snapshot revision was taken of, so only a current one is acknowledged.
 +    snapshots: BTreeMap<u64, u64>,
 +}
 +
@@ -244,25 +303,36 @@ index fb808de..3b24d82 100644
 +    }
  }
  
- fn local_storage() -> Option<web_sys::Storage> {
-@@ -160,8 +340,11 @@ impl eframe::App for WebShell {
+ impl eframe::App for WebShell {
+@@ -213,6 +395,7 @@ impl eframe::App for WebShell {
              self.app.status(msg);
          }
          self.app.logic(ctx);
 +        self.fulfill_bridge();
-         // Store changed preferences straight away: a reload or closed tab runs no exit code (#2132).
--        if let Some(json) = self.prefs.changed(&self.app) {
-+        if !self.embed
-+            && let Some(json) = self.prefs.changed(&self.app)
-+        {
-             match local_storage() {
-                 Some(store) => {
-                     if let Err(e) = store.set_item(crate::prefs::KEY, &json) {
+         if let Some(author) = &self.author {
+             author.keep_own_author(&self.settings);
+         }
+diff --git a/crates/fonts/src/fontdb/catalog.rs b/crates/fonts/src/fontdb/catalog.rs
+index 03793e7..99151fc 100644
+--- a/crates/fonts/src/fontdb/catalog.rs
++++ b/crates/fonts/src/fontdb/catalog.rs
+@@ -19,6 +19,11 @@ impl FontDb {
+         v
+     }
+ 
++    /// Every loaded face: the bundled ones first, then those added since, in the order added.
++    pub fn loaded_faces(&self) -> Vec<Arc<FontFace>> {
++        self.read_faces().clone()
++    }
++
+     /// The installed Chinese, Japanese and Korean families (English names), for the Font dialog's
+     /// Asian text font list.
+     pub fn east_asian_families(&self) -> Vec<String> {
 diff --git a/crates/ui-egui/src/app/commands.rs b/crates/ui-egui/src/app/commands.rs
-index 568c7ef..622485d 100644
+index b882e80..82d7cff 100644
 --- a/crates/ui-egui/src/app/commands.rs
 +++ b/crates/ui-egui/src/app/commands.rs
-@@ -578,7 +578,7 @@ impl WordApp {
+@@ -771,7 +771,7 @@ impl WordApp {
              }
              "ui.paneDock" => return Some(panes::dock_command(self, p)),
              "ui.collapseRibbon" => {
@@ -272,94 +342,148 @@ index 568c7ef..622485d 100644
              }
              "ui.focusRibbon" => {
 diff --git a/crates/ui-egui/src/ribbon.rs b/crates/ui-egui/src/ribbon.rs
-index ebdcd26..6031e80 100644
+index 6bbbf26..2ec7aa3 100644
 --- a/crates/ui-egui/src/ribbon.rs
 +++ b/crates/ui-egui/src/ribbon.rs
-@@ -173,8 +173,8 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
-                         let share_button = if level < 2 { share_full } else { 30.0 };
-                         let editing = crate::widgets::icon_text_button_width(ui, editing_label, regular(12.0), true, labels);
-                         let comment = crate::widgets::icon_text_button_width(ui, comments, regular(12.0), false, labels);
--                        // The gaps (6 + 4 + 8) and the strip's margin.
--                        spaced(share_button) + spaced(editing) + spaced(comment) + 18.0 + 12.0
-+                        // The gaps (6 + 4 + 8), the ribbon toggle button (22 + 4), and the strip's margin.
-+                        spaced(share_button) + spaced(editing) + spaced(comment) + 26.0 + 18.0 + 12.0
-                     };
-                     let button_levels = [button_widths(0), button_widths(1), button_widths(2)];
-                     let labels: Vec<&str> = tabs.iter().map(|(tab, custom)| if *custom { tab.as_str() } else { tl!(tab) }).collect();
-@@ -190,6 +190,14 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
-                         .collect();
-                     let plan = plan_strip(&specs, button_levels, ui.available_width(), MORE_TABS_W + 2.0);
-                     ui.with_layout(crate::rtl::far_side(ui, egui::Align::Center), |ui| {
-+                        let toggle_icon = if app.ui.ribbon_collapsed { "chevronDown" } else { "chevronUp" };
-+                        let toggle_tip = if app.ui.ribbon_collapsed { tl!("Show Ribbon") } else { tl!("Collapse the Ribbon") };
-+                        let toggle = crate::widgets::icon_button(ui, toggle_icon, toggle_tip);
-+                        toggle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), toggle_tip));
-+                        if toggle.clicked() {
-+                            let _ = app.run("ui.collapseRibbon", json!({}));
-+                        }
-+                        ui.add_space(4.0);
-                         // No document open (#1129): nothing to share, edit or comment on — but only
-                         // these buttons. Disabling the whole line took the tab strip with it: the
-                         // tabs took clicks that did nothing, so the empty window had no way back to
-@@ -327,10 +335,32 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
-                                     slide_underline(ui, tab, u, t.accent.gamma_multiply(entry), now, animate);
-                                 }
-                                 if resp.clicked() {
-+                                    let id = ui.id().with("ribbon_expanded_on_click");
-+                                    let was_collapsed = app.ui.ribbon_collapsed;
-                                     let _ = app.run("ui.tab", json!({"tab": tab}));
-+                                    if was_collapsed && tab != "File" {
-+                                        let _ = app.run("ui.collapseRibbon", json!({"value": false}));
-+                                        let now = ui.ctx().input(|i| i.time);
-+                                        ui.ctx().data_mut(|d| d.insert_temp(id, (tab.to_string(), now)));
-+                                    } else if !was_collapsed && !resp.double_clicked() {
-+                                        ui.ctx().data_mut(|d| d.remove::<(String, f64)>(id));
-+                                    }
-                                 }
-                                 if resp.double_clicked() && tab != "File" {
--                                    let _ = app.run("ui.collapseRibbon", json!({}));
-+                                    let id = ui.id().with("ribbon_expanded_on_click");
-+                                    let now = ui.ctx().input(|i| i.time);
-+                                    let just_expanded = ui.ctx().data_mut(|d| {
-+                                        let prev: Option<(String, f64)> = d.get_temp(id);
-+                                        if prev.as_ref().is_some_and(|(t_tab, t)| t_tab == tab && now - t < 0.6) {
-+                                            d.remove::<(String, f64)>(id);
-+                                            true
-+                                        } else {
-+                                            false
-+                                        }
-+                                    });
-+                                    if !just_expanded {
-+                                        let _ = app.run("ui.collapseRibbon", json!({}));
-+                                    }
-                                 }
-                                 if ghost.is_none() {
-                                     resp.context_menu(|ui| crate::widgets::customize_menu_items(ui, app));
-@@ -370,6 +400,9 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
-                                     for (tab, shown) in left_out {
-                                         if ui.selectable_label(app.ui.tab == tab, shown).clicked() {
-                                             let _ = app.run("ui.tab", json!({"tab": tab}));
-+                                            if app.ui.ribbon_collapsed && tab != "File" {
-+                                                let _ = app.run("ui.collapseRibbon", json!({"value": false}));
-+                                            }
-                                             ui.close();
-                                         }
-                                     }
+@@ -166,19 +166,26 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
+             CommandRef::with_params("ui.backstage", json!({"value": true, "page": "export"})),
+         )
+         .variant(Variant::PRIMARY),
++        // Outermost, so the collapsed ribbon can be opened without knowing the double click or Ctrl+F1.
++        StripEnd::command(
++            if app.ui.ribbon_collapsed { tl!("Show Ribbon") } else { tl!("Collapse the Ribbon") }.to_string(),
++            IconSpec::svg(IconId::new(if app.ui.ribbon_collapsed { "chevronDown" } else { "chevronUp" })),
++            CommandRef::with_params("ui.collapseRibbon", json!({"value": !app.ui.ribbon_collapsed})),
++        ),
+     ];
+     // The context menu's body captures these, never `app`, which the row body borrows.
+     let qat: Vec<String> = app.session.ribbon.qat().into_iter().map(str::to_string).collect();
+     let qat_shown = app.ui.quick_access_toolbar;
+     // The collapse state is written through `ui.collapseRibbon`, the one write path, when the strip toggles it.
+-    let mut collapsed = app.ui.ribbon_collapsed;
++    let was_collapsed = app.ui.ribbon_collapsed;
++    let mut collapsed = was_collapsed;
+     let context_open = std::cell::Cell::new(false);
+     let out = Ribbon::new(tl!("Ribbon").to_string(), &tabs, Bind::given(app.ui.tab.clone()))
+         .trailing(&ends)
+         .minimised(Bind::bound(&mut collapsed))
+         .context_menu(&mut |ui, request, _| {
+             context_open.set(true);
+-            context_menu::rows(ui, request, &qat, qat_shown);
++            context_menu::rows(ui, request, &qat, qat_shown, was_collapsed);
+         })
+         // Large icons 36 points square and every other icon 17 (`RIBBON_LOOK`), and the dialog
+         // launcher as a small corner arrow, as the old ribbon drew it.
+@@ -200,8 +207,19 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
+     if !ui.is_sizing_pass() {
+         app.chrome.ribbon_context_menu = context_open.get();
+     }
+-    if collapsed != app.ui.ribbon_collapsed {
+-        let _ = app.run("ui.collapseRibbon", json!({}));
++    // One click on a tab opens a collapsed ribbon. The strip reports a double click's toggle as its second click is
++    // pressed. When the first click opened the ribbon, that toggle would close it again at once, so it is dropped;
++    // when the toggle closed an open ribbon, the second click's release must not open it again.
++    let opened_at = ui.scope_id().with("ribbon_opened_by_click");
++    let (now, double) = ui.ctx().input(|i| (i.time, i.pointer.button_double_clicked(egui::PointerButton::Primary)));
++    if collapsed != was_collapsed {
++        let just_opened = !was_collapsed && ui.ctx().data_mut(|d| d.remove_temp::<f64>(opened_at)).is_some_and(|at| now - at < 0.6);
++        if !just_opened {
++            let _ = app.run("ui.collapseRibbon", json!({"value": collapsed}));
++        }
++    } else if was_collapsed && !double && clicked_tab(ui, &out).or_else(|| out.picked.clone()).is_some_and(|tab| tab != "File") {
++        let _ = app.run("ui.collapseRibbon", json!({"value": false}));
++        ui.ctx().data_mut(|d| d.insert_temp(opened_at, now));
+     }
+     // A click on a tab is reported as `shown`, a pick from the overflow menu as `picked`.
+     if let Some(tab) = out.picked.clone().or_else(|| out.shown.clone())
+@@ -219,6 +237,16 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
+     out
+ }
+ 
++/// The tab the primary button clicked this pass, the one already shown included (which the ribbon reports no change for).
++fn clicked_tab(ui: &Ui, out: &RibbonOutput<String>) -> Option<String> {
++    let at = ui.ctx().input(|i| i.pointer.primary_clicked().then(|| i.pointer.interact_pos()).flatten())?;
++    if ui.ctx().layer_id_at(at) != Some(ui.layer_id()) {
++        return None;
++    }
++    let elements = &out.controls.as_ref()?.elements;
++    out.tab_ids.iter().find(|(_, id)| elements.iter().any(|e| e.node() == *id && e.rect.contains(at))).map(|(tab, _)| tab.clone())
++}
++
+ /// The groups of the built-in tab `tab`.
+ // PLAN: the tab functions (`home`, `insert`, ..., `equation_tab::show`, `custom_groups`) still take `(app, ui)` at the
+ // base; their owners (ribbon-w9, w15-w19) port them to `(row, app)`, which is what is called here. `RibbonRow` has no
+diff --git a/crates/ui-egui/src/ribbon/context_menu.rs b/crates/ui-egui/src/ribbon/context_menu.rs
+index 2dc5a28..b81a1b9 100644
+--- a/crates/ui-egui/src/ribbon/context_menu.rs
++++ b/crates/ui-egui/src/ribbon/context_menu.rs
+@@ -18,7 +18,7 @@ fn row(ui: &mut Ui, label: &str, id: &str, params: Value) {
+ /// The rows of a ribbon control's context menu: put its command on (or take it off) the Quick Access Toolbar, then the
+ /// customize rows (#379). `qat` holds the toolbar's command ids and `qat_shown` whether the toolbar is visible. A
+ /// request with no command gets the customize rows alone.
+-pub(crate) fn rows(ui: &mut Ui, req: &RibbonMenuRequest, qat: &[String], qat_shown: bool) {
++pub(crate) fn rows(ui: &mut Ui, req: &RibbonMenuRequest, qat: &[String], qat_shown: bool, collapsed: bool) {
+     if let Some(command) = &req.command {
+         let id = command.id.as_str();
+         if qat.iter().any(|q| q == id) {
+@@ -28,16 +28,19 @@ pub(crate) fn rows(ui: &mut Ui, req: &RibbonMenuRequest, qat: &[String], qat_sho
+         }
+         Divider::horizontal().show(ui);
+     }
+-    customize_rows(ui, qat_shown);
++    customize_rows(ui, qat_shown, collapsed);
+ }
+ 
+ /// The rows of a command's context menu from the app's state: the title bar's Quick Access Toolbar uses it.
+ pub(crate) fn command_menu(ui: &mut Ui, app: &mut WordApp, req: &RibbonMenuRequest) {
+     let qat: Vec<String> = app.session.ribbon.qat().into_iter().map(str::to_string).collect();
+-    rows(ui, req, &qat, app.ui.quick_access_toolbar);
++    rows(ui, req, &qat, app.ui.quick_access_toolbar, app.ui.ribbon_collapsed);
+ }
+ 
+-fn customize_rows(ui: &mut Ui, qat_shown: bool) {
++fn customize_rows(ui: &mut Ui, qat_shown: bool, collapsed: bool) {
++    let toggle = if collapsed { tl!("Show the Ribbon") } else { tl!("Collapse the Ribbon") };
++    row(ui, toggle, "ui.collapseRibbon", json!({"value": !collapsed}));
++    Divider::horizontal().show(ui);
+     if !qat_shown {
+         row(ui, tl!("Show Quick Access Toolbar"), "ui.quickAccessToolbar", json!({"value": true}));
+     }
 diff --git a/crates/ui-egui/src/ribbon/tests.rs b/crates/ui-egui/src/ribbon/tests.rs
-index 61e4463..7445688 100644
+index 13172c2..f330b78 100644
 --- a/crates/ui-egui/src/ribbon/tests.rs
 +++ b/crates/ui-egui/src/ribbon/tests.rs
-@@ -1092,3 +1092,67 @@ fn shape_and_chart_formats_leave_out_of_range_sizes_alone() {
-     assert_eq!(before.0, Some((20.0, 2500.0)));
-     assert_eq!(shown(a), before, "Chart Design shown, the chart untouched");
+@@ -2370,3 +2370,60 @@ fn the_wheel_in_the_font_size_box_steps_the_size_and_keeps_focus() {
+     assert_ne!(size(&h), first, "a second notch steps again");
+     assert!(!craft::ui::runtime::focus::has(&ctx, page), "the box keeps the keyboard after the second notch");
  }
 +
++/// A collapsed ribbon opens from its toggle button and from one click on any tab, the shown one included; a double
++/// click collapses an open ribbon and leaves a collapsed one open.
 +#[test]
 +fn collapsed_ribbon_opens_from_toggle_button_and_tab_click() {
-+    use egui_kittest::kittest::Queryable;
++    use egui::accesskit::Role;
++
++    fn click(h: &mut Harness, at: egui::Pos2, times: usize) {
++        h.event(egui::Event::PointerMoved(at));
++        crate::test_harness::frames(h, 2);
++        for _ in 0..times {
++            for pressed in [true, false] {
++                h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
++                crate::test_harness::frames(h, 1);
++            }
++        }
++        crate::test_harness::frames(h, 3);
++    }
++    fn tab(h: &Harness, name: &str) -> egui::Pos2 {
++        h.get_by_role_and_label(Role::Tab, name).rect().center()
++    }
++
 +    let mut app = WordApp::new(Session::new(wordcraft_engine::sample::sample_document()), crate::Services::default());
 +    app.ui.ribbon_collapsed = true;
-+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
++    app.run("ui.tab", json!({"tab": "Home"})).unwrap();
++    // The default quarter of a second a frame is too slow for a double click.
++    let mut h = crate::test_harness::builder().with_size(vec2(2560.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
 +        |ui, app: &mut WordApp| {
 +            let ctx = ui.ctx().clone();
 +            app.logic(&ctx);
@@ -367,75 +491,152 @@ index 61e4463..7445688 100644
 +        },
 +        app,
 +    );
-+    let double_click_at = |h: &mut egui_kittest::Harness<'_, WordApp>, pos: egui::Pos2| {
-+        let click = |h: &mut egui_kittest::Harness<'_, WordApp>, pressed: bool| {
-+            h.event(egui::Event::PointerButton {
-+                pos,
-+                button: egui::PointerButton::Primary,
-+                pressed,
-+                modifiers: egui::Modifiers::NONE,
-+            });
-+        };
-+        h.event(egui::Event::PointerMoved(pos));
-+        h.step();
-+        click(h, true);
-+        h.step();
-+        click(h, false);
-+        h.step();
-+        click(h, true);
-+        h.step();
-+        click(h, false);
-+        h.run_steps(2);
-+    };
-+    h.run_steps(2);
-+    assert!(h.state().ui.ribbon_collapsed);
-+    h.get_by_label("Show Ribbon").click();
-+    h.run_steps(2);
-+    assert!(!h.state().ui.ribbon_collapsed, "clicking Show Ribbon expands the toolbar");
++    crate::test_harness::frames(&mut h, 4);
++    click_button(&mut h, "Show Ribbon");
++    assert!(!h.state().ui.ribbon_collapsed, "Show Ribbon opens it");
++    click_button(&mut h, "Collapse the Ribbon");
++    assert!(h.state().ui.ribbon_collapsed, "Collapse the Ribbon closes it");
 +
-+    h.get_by_label("Collapse the Ribbon").click();
-+    h.run_steps(2);
-+    assert!(h.state().ui.ribbon_collapsed, "clicking Collapse the Ribbon collapses it again");
-+
-+    h.get_by_label("Insert").click();
-+    h.run_steps(2);
-+    assert!(!h.state().ui.ribbon_collapsed, "single-clicking a tab when collapsed opens the ribbon");
++    let home = tab(&h, "Home");
++    click(&mut h, home, 1);
++    assert!(!h.state().ui.ribbon_collapsed, "one click on the shown tab opens it");
++    crate::test_harness::frames(&mut h, 60);
++    click(&mut h, home, 2);
++    assert!(h.state().ui.ribbon_collapsed, "a double click collapses an open ribbon");
++    crate::test_harness::frames(&mut h, 60);
++    let insert = tab(&h, "Insert");
++    click(&mut h, insert, 1);
++    assert!(!h.state().ui.ribbon_collapsed, "one click on another tab opens it");
 +    assert_eq!(h.state().ui.tab, "Insert");
 +
-+    h.run_steps(40);
-+    let home = h.get_by_label("Home").rect().center();
-+    double_click_at(&mut h, home);
-+    assert!(h.state().ui.ribbon_collapsed, "double-clicking a tab when expanded collapses the ribbon");
-+    assert_eq!(h.state().ui.tab, "Home");
-+
-+    h.run_steps(40);
-+    double_click_at(&mut h, home);
-+    assert!(!h.state().ui.ribbon_collapsed, "double-clicking a collapsed tab leaves the ribbon open");
-+
-+    assert_eq!(h.state_mut().run("ui.collapseRibbon", json!({"value": false})).unwrap(), json!({"collapsed": false}));
-+    assert!(!h.state().ui.ribbon_collapsed);
-+    assert_eq!(h.state_mut().run("ui.collapseRibbon", json!({"value": true})).unwrap(), json!({"collapsed": true}));
-+    assert!(h.state().ui.ribbon_collapsed);
++    h.state_mut().run("ui.collapseRibbon", json!({"value": true})).unwrap();
++    crate::test_harness::frames(&mut h, 60);
++    click(&mut h, insert, 2);
++    assert!(!h.state().ui.ribbon_collapsed, "a double click on a collapsed ribbon leaves it open");
 +}
-diff --git a/crates/ui-egui/src/widgets/groups.rs b/crates/ui-egui/src/widgets/groups.rs
-index 9ea90b7..35b32e0 100644
---- a/crates/ui-egui/src/widgets/groups.rs
-+++ b/crates/ui-egui/src/widgets/groups.rs
-@@ -258,9 +258,15 @@ pub fn command_menu(resp: &Response, app: &mut WordApp, id: &str) {
-     });
+diff --git a/crates/ui-egui/src/widgets/font_box.rs b/crates/ui-egui/src/widgets/font_box.rs
+index 73f92d4..a0027a2 100644
+--- a/crates/ui-egui/src/widgets/font_box.rs
++++ b/crates/ui-egui/src/widgets/font_box.rs
+@@ -100,6 +100,52 @@ pub fn font_box(ui: &mut Ui, app: &mut WordApp, label: impl Into<Label>, family:
+     out
  }
  
--/// "Customize the Ribbon…" and "Customize Quick Access Toolbar…" (context menus), and "Show
--/// Quick Access Toolbar" while the toolbar is hidden (#1945).
-+/// "Show/Collapse the Ribbon", "Customize the Ribbon…", and "Customize Quick Access Toolbar…"
-+/// (context menus), and "Show Quick Access Toolbar" while the toolbar is hidden (#1945).
- pub fn customize_menu_items(ui: &mut Ui, app: &mut WordApp) {
-+    let toggle_label = if app.ui.ribbon_collapsed { tl!("Show the Ribbon") } else { tl!("Collapse the Ribbon") };
-+    if ui.button(toggle_label).clicked() {
-+        let _ = app.run("ui.collapseRibbon", serde_json::json!({}));
-+        ui.close();
++/// The document fonts a browser's catalog lists. The catalog's first scan needs a thread, which a browser doesn't
++/// have, and finds no font folders there; without this every font box stays on "Loading fonts…".
++#[cfg(any(test, target_arch = "wasm32"))]
++#[derive(Default)]
++struct ListedFonts {
++    /// The database's generation when the catalog was last filled.
++    generation: Option<u64>,
++    /// The faces listed, by id.
++    faces: std::collections::BTreeSet<u32>,
++}
++
++#[cfg(any(test, target_arch = "wasm32"))]
++impl ListedFonts {
++    /// Lists the faces `db` has loaded, when they changed since the last call, and leaves `catalog` ready.
++    fn update(&mut self, catalog: &Catalog, db: &wordcraft_fonts::FontDb) {
++        use craft::font_manager::Source;
++
++        let generation = db.generation();
++        if self.generation.replace(generation) == Some(generation) {
++            return;
++        }
++        let loaded = db.loaded_faces();
++        if self.faces.iter().any(|id| loaded.iter().all(|f| f.id() != *id)) {
++            // A font was removed, and the catalog removes added faces only by their source.
++            catalog.remove_added(Source::User);
++            self.faces.clear();
++        }
++        // The faces of a collection share its file, which the catalog reads whole.
++        let mut files = std::collections::BTreeSet::new();
++        for face in &loaded {
++            if !self.faces.insert(face.id()) {
++                continue;
++            }
++            // A face is never unloaded, so the catalog reads its bytes in place.
++            let data = wordcraft_fonts::FaceRef::of(face).get().data();
++            if files.insert(data.as_ptr())
++                && let Err(e) = catalog.add_static(data, Source::User)
++            {
++                log::warn!("couldn't list the font {:?}: {e:?}", face.family);
++            }
++        }
++        // This lookup reads the added faces and runs the first scan here.
++        catalog.families();
 +    }
-+    ui.separator();
-     if !app.ui.quick_access_toolbar && ui.button(tl!("Show Quick Access Toolbar")).clicked() {
-         let _ = app.run("ui.quickAccessToolbar", serde_json::json!({"value": true}));
-         ui.close();
++}
++
+ impl WordApp {
+     /// The font catalog every font box lists: the process's one catalog (or an isolated test
+     /// catalog when set).
+@@ -108,7 +154,14 @@ impl WordApp {
+         if let Some(catalog) = &self.font_catalog {
+             return Arc::clone(catalog);
+         }
+-        Arc::clone(Catalog::global())
++        let catalog = Catalog::global();
++        #[cfg(target_arch = "wasm32")]
++        {
++            static LISTED: Mutex<Option<ListedFonts>> = Mutex::new(None);
++            let mut listed = LISTED.lock().unwrap_or_else(PoisonError::into_inner);
++            listed.get_or_insert_default().update(catalog, wordcraft_fonts::FontDb::global());
++        }
++        Arc::clone(catalog)
+     }
+ 
+     /// The font pickers' remembered state: stars and the one recent-fonts list.
+@@ -121,3 +174,52 @@ impl WordApp {
+         self.ui.font_picker = settings;
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use craft::font_manager::craft_font_catalog::{FontEnv, Os};
++    use wordcraft_fonts::FontDb;
++
++    use super::*;
++
++    /// In a browser nothing scans the catalog, so the font box listed no fonts and stayed disabled.
++    #[test]
++    fn browser_catalog_lists_the_loaded_fonts() {
++        let catalog = Catalog::new(FontEnv { os: Os::None, ..Default::default() }).with_font_service(false);
++        let db = FontDb::with_font_dirs(Vec::new());
++        let has = |family: &str| catalog.families().iter().any(|f| f == family);
++        let mut listed = ListedFonts::default();
++        assert!(!catalog.is_ready());
++
++        listed.update(&catalog, &db);
++        assert!(catalog.is_ready(), "the picker waits for this");
++        assert!(has("Inter") && has("Source Sans 3") && has("Source Serif 4"), "{:?}", catalog.families());
++        let before = catalog.generation();
++        listed.update(&catalog, &db);
++        assert_eq!(catalog.generation(), before, "nothing changed, so nothing is read again");
++
++        let name = "JetBrains Demo";
++        let font = renamed_font("Demo");
++        db.install_font("added.ttf", &font).expect("installs");
++        listed.update(&catalog, &db);
++        assert!(has(name) && has("Inter"), "{:?}", catalog.families());
++
++        db.remove_user_font(name).expect("removes");
++        listed.update(&catalog, &db);
++        assert!(!has(name) && has("Inter"), "{:?}", catalog.families());
++    }
++
++    /// JetBrains Mono with "Mono" replaced in its names by `word`, of the same length.
++    fn renamed_font(word: &str) -> Vec<u8> {
++        let wide = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
++        let (from, to) = (wide("JetBrains Mono"), wide(&format!("JetBrains {word}")));
++        assert_eq!(from.len(), to.len());
++        let mut font = wordcraft_fonts::bundled().last().expect("bundled fonts").to_vec();
++        let found: Vec<usize> = font.windows(from.len()).enumerate().filter(|(_, w)| *w == from).map(|(i, _)| i).collect();
++        assert!(!found.is_empty(), "the last bundled font is JetBrains Mono");
++        for at in found {
++            font[at..at + to.len()].copy_from_slice(&to);
++        }
++        font
++    }
++}

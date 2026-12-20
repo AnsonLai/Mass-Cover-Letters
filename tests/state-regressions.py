@@ -1,6 +1,6 @@
 """Run with python tests/state-regressions.py. Requires Playwright and Chrome.
 
-Covers the findings in frontend-state-audit-experience-bank.md: draft recovery,
+Covers the findings in the frontend state audits: startup, stalled files, draft recovery,
 renames, queue changes, batch reruns, engine failures, saved answers and setup.
 Uses synthetic data and mocked Gemini.
 Pass test names or an entry page to run only those.
@@ -87,10 +87,15 @@ class App:
         self.context = context
         self.page = context.new_page()
         self.page.set_default_timeout(15000)
-        self.page.on("dialog", lambda dialog: (self.dialogs.append(dialog.message), dialog.accept()))
+        self.accept = True
+        self.page.on("dialog", self.on_dialog)
         self.page.goto(origin + "/seed")
         self.page.evaluate(suite.SEED)
         self.page.evaluate(SETUP, {"jobs": jobs, **setup})
+
+    def on_dialog(self, dialog):
+        self.dialogs.append(dialog.message)
+        dialog.accept() if self.accept else dialog.dismiss()
 
     def wait_ready(self):
         # The button starts enabled in the HTML. The model list shows that startup has begun.
@@ -698,6 +703,656 @@ def test_add_and_remove_together(app):
 
 
 test_add_and_remove_together.options = {"second": "done"}
+
+
+FULL_STORAGE = """const put = IDBObjectStore.prototype.put;
+IDBObjectStore.prototype.put = function(...args) {
+  if (sessionStorage.full) throw new DOMException('Full', 'QuotaExceededError');
+  return put.apply(this, args);
+};"""
+TAILORED = {"candidates": [{"content": {"parts": [{"text": json.dumps({"recommendation": "ok", "operations": []})}]}}]}
+
+
+def test_full_storage_does_not_block_loading(app):
+    """Text that storage refuses opens as an unsaved draft, and is saved once there is room."""
+    app.context.add_init_script(FULL_STORAGE)
+    app.open()
+    app.questions()
+    page = app.page
+    page.evaluate("sessionStorage.full = '1'")
+    page.fill(DRAFT, "Only copy")
+    expect(page.locator(NOTICE)).to_contain_text("Could not save")
+    for _ in range(2):
+        app.open()
+        expect(page.locator(".job-item")).to_have_count(1)
+        expect(page.locator(DRAFT).first).to_have_value("Only copy")
+        expect(page.locator(NOTICE)).to_contain_text("Could not save")
+    page.evaluate("sessionStorage.removeItem('full')")
+    page.fill(DRAFT, "Only copy, edited")
+    expect(page.locator(NOTICE)).to_have_text("Draft saved in this browser.")
+    app.open()
+    expect(page.locator(DRAFT).first).to_have_value("Only copy, edited")
+    expect(page.locator(NOTICE)).to_have_text("Draft saved in this browser.")
+
+
+def test_clear_all_works_after_failed_startup(app):
+    """Data that cannot be loaded can still be cleared, and other actions explain the problem."""
+    app.page.evaluate("""async () => {
+      const {createDocumentStore} = await import('/document-store.js');
+      const store = await createDocumentStore();
+      await store.putJson('session:state', {jobs: [], sampleDocuments: [null]});
+      store.close();
+    }""")
+    page = app.page
+    page.goto(app.url)
+    expect(page.locator("#toastHost")).to_contain_text("load saved applications")
+    page.set_input_files("#sampleFilesInput", {"name": "a.txt", "mimeType": "text/plain", "buffer": b"Some text"})
+    expect(page.locator("#toastHost")).to_contain_text("Reload this page")
+    page.click("#settingsBtn")
+    page.click("#clearAllDataBtn")
+    app.wait_ready()
+    assert "deletes your Experience Bank" in app.dialogs[0]
+    expect(page.locator(".job-item")).to_have_count(0)
+    page.set_input_files("#sampleFilesInput", {"name": "a.txt", "mimeType": "text/plain", "buffer": b"Some text"})
+    expect(page.locator("#bankFiles")).to_contain_text("a.txt")
+
+
+def test_stalled_outside_files_do_not_block_startup(app):
+    """The page starts even if every file from another site never answers."""
+    app.context.route(lambda url: not url.startswith("http://127.0.0.1"), lambda route: None)
+    app.page.goto(app.url, wait_until="commit")
+    app.wait_ready()
+    app.page.click("#settingsBtn")
+    expect(app.page.locator("#settingsModal")).to_be_visible()
+    expect(app.page.locator(".support-link")).to_have_attribute("href", "https://buymeacoffee.com/ansonlai")
+
+
+def test_stalled_pdf_reader_unlocks(app):
+    """A PDF reader that never loads is given up on, and the app can be used again."""
+    app.context.route("**/pdf.min.mjs", lambda route: None)
+    page = app.page
+    page.clock.install()
+    app.open()
+    page.set_input_files("#sampleFilesInput", {"name": "a.pdf", "mimeType": "application/pdf", "buffer": b"%PDF-1.4"})
+    expect(page.locator("#runSelectedBtn")).to_be_disabled()
+    page.clock.fast_forward(31000)
+    expect(page.locator("#toastHost")).to_contain_text("PDF reader could not load")
+    expect(page.locator("#runSelectedBtn")).to_be_enabled()
+    app.questions()
+
+
+def test_stalled_preview_does_not_lock(app):
+    """Uploads and generation finish without waiting for the preview library."""
+    app.context.add_init_script("delete window.docx")
+    app.context.route(lambda url: url.endswith("+esm"), lambda route: None)
+    page = app.page
+    page.goto(app.url, wait_until="commit")
+    app.wait_ready()
+    page.set_input_files("#baseFileInput", str(suite.ROOT / "tests/fixtures/wordcraft-export-b.docx"))
+    expect(page.locator("#baseFileMeta")).to_contain_text("wordcraft-export-b.docx")
+    expect(page.locator("#runSelectedBtn")).to_be_enabled()
+    page.click("#runSelectedBtn")
+    page.wait_for_function("window.__requests.length === 2")
+    app.respond(TAILORED)
+    expect(page.locator("#toastHost")).to_contain_text("Done")
+    expect(page.locator("#runSelectedBtn")).to_be_enabled()
+
+
+def second_tab(app):
+    other = app.context.new_page()
+    other.goto(app.url)
+    other.wait_for_function("""() => document.querySelector('#modelSelect').options.length > 0
+      && !document.querySelector('#previewQuestionsBtn').disabled""")
+    other.click("#previewQuestionsBtn")
+    return other
+
+
+def test_draft_for_removed_job_is_not_reported_saved(app):
+    """Text typed for a job removed in another tab is kept, and offered after a reload."""
+    app.open()
+    other = second_tab(app)
+    app.page.click(".job-item-remove")
+    expect(app.page.locator(".job-item")).to_have_count(0)
+    for text in ["T", "Typed here"]:
+        other.locator(DRAFT).first.fill(text)
+    expect(other.locator(NOTICE)).to_contain_text("This job was removed in another tab")
+    assert other.evaluate(READ, "questions:job:a") is None
+    other.reload()
+    other.locator("#previewQuestionsBtn:enabled").click()
+    expect(other.locator("#questionsPanel > section textarea")).to_have_value("Typed here")
+
+
+def test_clear_all_is_final_for_other_tabs(app):
+    """A tab that was open during Clear All Data cannot write drafts back."""
+    app.open()
+    other = second_tab(app)
+    app.page.click("#settingsBtn")
+    app.page.click("#clearAllDataBtn")
+    expect(app.page.locator("#baseFileMeta")).to_contain_text("No base")
+    other.locator(DRAFT).first.fill("After clear")
+    expect(other.locator(NOTICE)).to_contain_text("This job was removed in another tab")
+    assert app.page.evaluate(READ, "questions:job:a") is None
+
+
+def test_standalone_draft_is_not_hidden_by_new_job(app):
+    """A draft without a job is not stored once another tab has added a job."""
+    app.open()
+    other = second_tab(app)
+    app.page.fill("#jobDescriptionInput", "Company: Acme\nRole: Analyst")
+    app.page.click("#addJobBtn")
+    expect(app.page.locator(".job-item")).to_have_count(1)
+    other.locator(DRAFT).first.fill("No job yet")
+    expect(other.locator(NOTICE)).to_contain_text("A job was added in another tab")
+    assert other.evaluate(READ, "questions:standalone") is None
+    other.reload()
+    other.locator("#previewQuestionsBtn:enabled").click()
+    expect(other.locator("#questionsPanel > section textarea")).to_have_value("No job yet")
+
+
+test_standalone_draft_is_not_hidden_by_new_job.options = {"jobs": False}
+
+
+def test_undo_accept_asks_before_deleting_edits(app):
+    """Undo keeps later edits unless the user agrees, and does not ask when there are none."""
+    saved_edits = """async save => {
+      const {createDocumentStore} = await import('/document-store.js');
+      const drafts = await import('/wordcraft-drafts.js');
+      const store = await createDocumentStore();
+      if (save) await drafts.saveDraft(store, 'a:result',
+        await drafts.sourceFingerprint(store, 'a:result', await store.getBlob('a:result')), await store.getBlob('base:source'));
+      const draft = await store.getDraft('wordcraft:draft:a:result');
+      store.close();
+      return Boolean(draft);
+    }"""
+    app.open()
+    page = app.page
+    page.click("#acceptAllChangesBtn")
+    expect(page.locator("#toastHost")).to_contain_text("Accepted")
+    page.click("#undoAcceptBtn")
+    expect(page.locator("#toastHost")).to_contain_text("Restored")
+    assert not app.dialogs
+    page.click("#acceptAllChangesBtn")
+    expect(page.locator("#toastHost")).to_contain_text("Accepted")
+    assert page.evaluate(saved_edits, True)
+    app.accept = False
+    page.click("#undoAcceptBtn")
+    expect(page.locator("#runSelectedBtn")).to_be_enabled()
+    assert len(app.dialogs) == 1 and "edits you made after accepting" in app.dialogs[0]
+    assert page.evaluate(saved_edits, False)
+    expect(page.locator("#undoAcceptBtn")).to_be_visible()
+    app.accept = True
+    page.click("#undoAcceptBtn")
+    expect(page.locator("#toastHost")).to_contain_text("Restored")
+    assert not page.evaluate(saved_edits, False)
+
+
+def test_generation_without_browser_storage(app):
+    """A validated key works for the visit when the browser blocks all storage."""
+    app.context.add_init_script("""
+      for (const name of ['localStorage', 'sessionStorage']) {
+        Object.defineProperty(window, name, {get() { throw new DOMException('Denied', 'SecurityError'); }});
+      }
+      IDBFactory.prototype.open = () => { throw new DOMException('Denied', 'SecurityError'); };""")
+    app.open()
+    page = app.page
+    page.click("#welcomeSkipBtn")
+    page.set_input_files("#baseFileInput", str(suite.ROOT / "tests/fixtures/wordcraft-export-b.docx"))
+    expect(page.locator("#baseFileMeta")).to_contain_text("wordcraft-export-b.docx")
+    page.fill("#jobDescriptionInput", "Company: Acme\nRole: Analyst")
+    page.click("#addJobBtn")
+    expect(page.locator(".job-item")).to_have_count(1)
+    page.click("#settingsBtn")
+    page.fill("#apiKeyInput", "first-key-123456")
+    page.click("#saveApiKeyBtn")
+    expect(page.locator("#toastHost")).to_contain_text("blocked saving this key")
+    app.respond({"models": []})
+    expect(page.locator("#apiKeyValidationChip")).to_contain_text("✓")
+    page.fill("#apiKeyInput", "other-key-123456")
+    expect(page.locator("#apiKeyValidationChip")).to_have_text("Not validated")
+    page.fill("#apiKeyInput", "first-key-123456")
+    page.click("#settingsCloseBtn")
+    page.click("#runSelectedBtn")
+    app.respond(TAILORED)
+    expect(page.locator(".job-item-status")).to_have_text("Completed")
+
+
+SUBMIT = ".questions-form [type=submit]"
+ANSWERS = [{"id": "x", "question": "Q1", "answer": "First answer", "savedAt": 1},
+           {"id": "y", "question": "Q2", "answer": "Second answer", "savedAt": 2, "unreviewed": True}]
+
+
+def open_bank(app):
+    app.page.evaluate("""async answers => {
+      const {createDocumentStore} = await import('/document-store.js');
+      const store = await createDocumentStore();
+      await store.putJson('samples:saved-answers', answers);
+      store.close();
+    }""", ANSWERS)
+    app.open()
+    app.page.click("#savedAnswersPanel summary")
+    return app.page.locator("#savedAnswersPanel li")
+
+
+def test_answers_wait_for_the_same_job(app):
+    """A job is tailored or answered, not both at once. Other jobs are unaffected."""
+    app.open()
+    page = app.page
+    app.select("Example")
+    page.click("#runSelectedBtn")
+    page.wait_for_function("window.__requests.length === 2")
+    app.questions()
+    page.fill(DRAFT, "Why?")
+    page.click(SUBMIT)
+    expect(page.locator(".questions-form")).to_contain_text("This job is being tailored")
+    app.respond(TAILORED)
+    expect(page.locator("#runSelectedBtn")).to_be_enabled()
+    page.click(SUBMIT)
+    page.wait_for_function("window.__requests.length === 1")
+    page.click("#previewCoverLetterBtn")
+    page.click("#runSelectedBtn")
+    expect(page.locator("#toastHost")).to_contain_text("Answers for Example")
+    app.select("Second")
+    page.click("#runSelectedBtn")
+    page.wait_for_function("window.__requests.length === 3")
+    page.evaluate("response => window.__requests.shift()(new Response(JSON.stringify(response)))",
+                  {"candidates": [{"content": {"parts": [{"text": json.dumps({"answers": ["Because."]})}]}}]})
+    app.select("Example")
+    app.questions()
+    expect(page.locator(".question-results textarea")).to_have_value("Because.")
+    app.respond(TAILORED)
+    expect(page.locator("#runSelectedBtn")).to_be_enabled()
+
+
+test_answers_wait_for_the_same_job.options = {"second": "done"}
+
+
+def test_own_saves_are_not_blamed_on_another_tab(app):
+    """Renaming a job while documents are being read does not stop an export or a run."""
+    app.context.add_init_script("""
+      window.JSZip = class { file() {} async generateAsync() { return new Blob(['zip']); } };
+      const digest = SubtleCrypto.prototype.digest;
+      SubtleCrypto.prototype.digest = async function(...args) {
+        await new Promise(resolve => setTimeout(resolve, 300));
+        return digest.apply(this, args);
+      };""")
+    app.open()
+    page = app.page
+    for button, name in [("#downloadBtn", "First"), ("#runSelectedBtn", "Other")]:
+        page.click("#editJobMetaBtn")
+        page.fill("#editJobCompanyInput", name)
+        page.click(button)
+        page.wait_for_timeout(100)
+        page.click("#saveJobMetaBtn")
+        if button == "#downloadBtn":
+            expect(page.locator("#toastHost")).to_contain_text("Exported")
+        else:
+            page.wait_for_function("window.__requests.length === 2")
+            app.respond(TAILORED)
+            expect(page.locator("#toastHost")).to_contain_text("Done")
+        expect(page.locator("#selectedJobTitle")).to_contain_text(name)
+
+
+def test_leaving_warns_about_work_in_progress(app):
+    """Leaving asks first during a run, during an answer request and with an unsaved draft."""
+    app.open()
+    page = app.page
+    asked = []
+    page.on("dialog", lambda dialog: asked.append(dialog.type))
+    page.click("#runSelectedBtn")
+    page.wait_for_function("window.__requests.length === 2")
+    app.open()
+    assert asked == ["beforeunload"], asked
+    app.questions()
+    page.fill(DRAFT, "Why?")
+    expect(page.locator(NOTICE)).to_have_text("Draft saved in this browser.")
+    app.open()
+    assert len(asked) == 1, asked
+    page.click(SUBMIT)
+    page.wait_for_function("window.__requests.length === 1")
+    app.open()
+    assert len(asked) == 2, asked
+    app.fail_next_save("questions:job:a")
+    page.fill(DRAFT, "Not stored")
+    expect(page.locator(NOTICE)).to_contain_text("Could not save")
+    app.open()
+    assert len(asked) == 3, asked
+    app.fail_next_save("questions:job:a")
+    page.fill(DRAFT, "Not stored either")
+    expect(page.locator(NOTICE)).to_contain_text("Could not save")
+    page.click("#settingsBtn")
+    page.click("#clearAllDataBtn")
+    expect(page.locator(".job-item")).to_have_count(0)
+    app.wait_ready()
+    assert asked[3:] == ["confirm"], asked
+
+
+def test_saved_answer_is_locked_while_saving(app):
+    """Nothing can be typed or pressed in a row until its save finishes, even if the list is redrawn."""
+    rows = open_bank(app)
+    page = app.page
+    rows.first.get_by_text("Edit", exact=True).click()
+    rows.first.locator("textarea").fill("Edited once")
+    locked = page.evaluate("""() => {
+      const rows = document.querySelectorAll('#savedAnswersPanel li');
+      rows[1].querySelectorAll('button')[1].click();
+      rows[0].querySelector('button').click();
+      return rows[0].querySelector('textarea').readOnly
+        && [...rows[0].querySelectorAll('button')].every(button => button.disabled);
+    }""")
+    assert locked
+    expect(rows.first.locator("p").first).to_have_text("Edited once")
+    expect(rows.nth(1)).not_to_contain_text("Check the facts")
+    assert [item["answer"] for item in page.evaluate(READ, "samples:saved-answers")] == ["Edited once", "Second answer"]
+    rows.first.get_by_text("Edit", exact=True).click()
+    rows.first.locator("textarea").fill("Edited twice")
+    app.fail_next_save("session:state")
+    rows.first.get_by_text("Save changes").click()
+    expect(page.locator("#toastHost")).to_contain_text("Could not save your changes")
+    rows.first.locator("textarea").fill("Edited twice, still here")
+    rows.first.get_by_text("Save changes").click()
+    expect(rows.first.locator("p").first).to_have_text("Edited twice, still here")
+
+
+def test_failed_clear_keeps_open_edits(app):
+    """Clear All Data forgets unsaved text only once everything is cleared."""
+    rows = open_bank(app)
+    page = app.page
+    rows.first.get_by_text("Edit", exact=True).click()
+    rows.first.locator("textarea").fill("Long unsaved edit")
+    app.fail_next_save("session:state")
+    page.click("#settingsBtn")
+    page.click("#clearAllDataBtn")
+    expect(page.locator("#toastHost")).to_contain_text("save this change")
+    page.click("#settingsCloseBtn")
+    rows.nth(1).get_by_text("Mark as checked").click()
+    expect(page.locator("#toastHost")).to_contain_text("marked as checked")
+    expect(rows.first.locator("textarea")).to_have_value("Long unsaved edit")
+
+
+def test_rename_keeps_names_filled_in_by_a_run(app):
+    """Saving the open name form changes only the fields the user edited."""
+    app.open()
+    page = app.page
+    page.click("#editJobMetaBtn")
+    page.fill("#editJobCompanyInput", "")
+    page.fill("#editJobRoleInput", "")
+    page.click("#saveJobMetaBtn")
+    expect(page.locator("#jobMetaEditForm")).to_be_hidden()
+    page.click("#runSelectedBtn")
+    page.wait_for_function("window.__requests.length === 2")
+    page.click("#editJobMetaBtn")
+    page.fill("#editJobRoleInput", "Senior Counsel")
+    app.respond({"candidates": [{"content": {"parts": [{"text": json.dumps(
+        {"recommendation": "ok", "operations": [], "inferredCompany": "Acme", "inferredRole": "Counsel"})}]}}]})
+    expect(page.locator(".job-item-title")).to_have_text("Acme")
+    expect(page.locator("#editJobCompanyInput")).to_have_value("Acme")
+    expect(page.locator("#editJobRoleInput")).to_have_value("Senior Counsel")
+    page.click("#saveJobMetaBtn")
+    expect(page.locator("#selectedJobTitle")).to_have_text("Acme - Senior Counsel")
+    page.click("#editJobMetaBtn")
+    page.fill("#editJobCompanyInput", "")
+    page.click("#saveJobMetaBtn")
+    expect(page.locator("#selectedJobTitle")).to_have_text("Senior Counsel")
+
+
+def test_tour_buttons_handle_enter(app):
+    """Enter presses the focused tour button, and moves on when no button has focus."""
+    app.open()
+    page = app.page
+    page.click("#settingsBtn")
+    page.click("#onboardingBtn")
+    step = page.locator(".tour-step-label")
+    expect(step).to_contain_text("Step 1")
+    page.keyboard.press("Enter")
+    expect(step).to_contain_text("Step 2")
+    page.locator("[data-tour-action=next]").press("Enter")
+    expect(step).to_contain_text("Step 3")
+    page.locator("[data-tour-action=back]").press("Enter")
+    expect(step).to_contain_text("Step 2")
+    page.locator("[data-tour-action=skip]").press("Enter")
+    expect(page.locator(".tour-popover")).to_have_count(0)
+
+
+def open_editor(app):
+    """Start the real editor. Returns its status note and the button beside it."""
+    page = app.page
+    page.evaluate("localStorage.setItem('coverLetterAi.documentEditing', 'true')")
+    page.goto(app.url)
+    app.wait_ready()
+    note = page.locator(".wordcraft-export-note span")
+    expect(note).to_contain_text("save automatically", timeout=60000)
+    return note, page.locator(".wordcraft-export-note button")
+
+
+def type_in_editor(app, text):
+    box = app.page.locator("#previewHost iframe").bounding_box()
+    app.page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    app.page.keyboard.type(text)
+
+
+def test_editor_keeps_its_save_error(app):
+    """In the real editor, a failed save stays visible after a blocked action, then clears once saved."""
+    page = app.page
+    note, retry = open_editor(app)
+    page.evaluate("""() => {
+      const put = IDBObjectStore.prototype.put;
+      window.__full = true;
+      IDBObjectStore.prototype.put = function(...args) {
+        if (window.__full && String(args[1]).startsWith('wordcraft:draft')) throw new DOMException('Full', 'QuotaExceededError');
+        return put.apply(this, args);
+      };
+      window.__notes = [];
+      const note = document.querySelector('.wordcraft-export-note span');
+      new MutationObserver(() => window.__notes.push(note.textContent)).observe(note, {childList: true, characterData: true, subtree: true});
+    }""")
+    type_in_editor(app, "Edited here ")
+    expect(note).to_contain_text("Browser storage is full")
+    page.evaluate("window.__notes.length = 0")
+    page.click("#acceptAllChangesBtn")
+    expect(page.locator("#toastHost")).to_contain_text("could not be saved")
+    page.wait_for_timeout(300)
+    expect(note).to_contain_text("Browser storage is full")
+    expect(retry).to_be_visible()
+    notes = page.evaluate("window.__notes")
+    assert not any("save automatically" in text for text in notes), notes
+    page.evaluate("window.__full = false")
+    retry.click()
+    expect(note).to_contain_text("Edits saved")
+    expect(retry).to_be_hidden()
+    page.click("#acceptAllChangesBtn")
+    expect(page.locator("#toastHost")).to_contain_text("Accepted")
+    expect(retry).to_be_hidden()
+
+
+def test_progress_stays_visible_while_adding_a_job(app):
+    """A message shown during a run does not replace the run's progress."""
+    app.open()
+    page = app.page
+    page.click("#runSelectedBtn")
+    page.wait_for_function("window.__requests.length === 2")
+    strip = page.locator("#statusBanner.status-progress-strip")
+    expect(strip).to_contain_text("Example")
+    page.fill("#jobDescriptionInput", "Another posting")
+    page.click("#addJobBtn")
+    expect(page.locator(".job-item")).to_have_count(2)
+    expect(page.locator("#toastHost")).to_contain_text("Added job")
+    expect(strip).to_be_visible()
+    expect(strip).to_contain_text("Example")
+    app.respond(TAILORED)
+    expect(page.locator("#runSelectedBtn")).to_be_enabled()
+    expect(page.locator("#statusBanner")).to_be_hidden()
+
+
+def test_typed_names_survive_selecting_another_job(app):
+    """Each job keeps its own open name form until it is saved or cancelled."""
+    app.open()
+    page = app.page
+    company = page.locator("#editJobCompanyInput")
+    form = page.locator("#jobMetaEditForm")
+    page.click("#editJobMetaBtn")
+    company.fill("Typed for the first")
+    app.select("Second")
+    expect(form).to_be_hidden()
+    page.click("#editJobMetaBtn")
+    expect(company).to_have_value("Second")
+    company.fill("Typed for the second")
+    app.select("Example")
+    expect(company).to_have_value("Typed for the first")
+    page.click("#saveJobMetaBtn")
+    expect(page.locator("#selectedJobTitle")).to_contain_text("Typed for the first")
+    app.select("Second")
+    expect(company).to_have_value("Typed for the second")
+    page.click("#cancelJobMetaBtn")
+    expect(form).to_be_hidden()
+    page.click("#editJobMetaBtn")
+    expect(company).to_have_value("Second")
+
+
+test_typed_names_survive_selecting_another_job.options = {"second": "done"}
+
+
+def test_first_job_waits_for_standalone_answers(app):
+    """Adding the first job does not throw away answers that are still being drafted."""
+    app.open()
+    app.questions()
+    page = app.page
+    page.fill(DRAFT, "Why?")
+    page.click(SUBMIT)
+    page.wait_for_function("window.__requests.length === 1")
+    page.fill("#jobDescriptionInput", "First posting")
+    page.click("#addJobBtn")
+    expect(page.locator("#toastHost")).to_contain_text("Answers are still being drafted")
+    expect(page.locator("#jobDescriptionInput")).to_have_value("First posting")
+    app.answer("Because.")
+    expect(page.locator(".question-results textarea")).to_have_value("Because.")
+    page.click("#addJobBtn")
+    expect(page.locator(".job-item")).to_have_count(1)
+    expect(page.locator(".question-results textarea")).to_have_value("Because.")
+
+
+test_first_job_waits_for_standalone_answers.options = {"jobs": False}
+
+
+def test_unreadable_bank_file_is_marked(app):
+    """A bank file whose text could not be read says so, like the base letter and resume."""
+    app.engine_down = True
+    app.open()
+    expect(app.page.locator("#bankFiles li")).to_contain_text("old.docx (couldn\u2019t be read")
+    app.engine_down = False
+    app.open()
+    expect(app.page.locator("#bankFiles li")).to_contain_text("old.docx")
+    expect(app.page.locator("#bankFiles li")).not_to_contain_text("be read")
+
+
+test_unreadable_bank_file_is_marked.options = {"legacy": True}
+
+
+def test_version_link_waits_for_answers(app):
+    """The link to the main tool waits for answers, as it does for a run."""
+    app.url = app.url.replace("index.html", "wordcraft-demo.html")
+    app.open()
+    app.questions()
+    page = app.page
+    page.fill(DRAFT, "Why?")
+    page.click(SUBMIT)
+    page.wait_for_function("window.__requests.length === 1")
+    page.click("[data-version-link]")
+    expect(page.locator("#toastHost")).to_contain_text("wait for your answers")
+    app.answer("Because.")
+    expect(page.locator(".question-results textarea")).to_have_value("Because.")
+    page.click("[data-version-link]")
+    page.wait_for_url("**/index.html")
+
+
+def test_other_file_in_editor_can_be_left(app):
+    """In the real editor, another file opened there is reported, never saved as ours, and can be closed."""
+    app.context.add_init_script(
+        "window.JSZip = class { file() {} async generateAsync() { return new Blob(['zip']); } };")
+    note, button = open_editor(app)
+    page = app.page
+    type_in_editor(app, "Ours ")
+    expect(note).to_contain_text("Edits saved")
+    drafts = """async () => {
+      const {createDocumentStore} = await import('/document-store.js');
+      const store = await createDocumentStore();
+      const draft = await store.getDraft('wordcraft:draft:a:result');
+      store.close();
+      return draft?.version ?? null;
+    }"""
+    saved = page.evaluate(drafts)
+    assert saved
+    open_file = """async () => {
+      const bytes = new Uint8Array(await (await fetch('/tests/fixtures/wordcraft-export-b.docx')).arrayBuffer());
+      await document.querySelector('#previewHost iframe').contentWindow.wordcraftLoad('other.docx', bytes);
+    }"""
+    page.evaluate(open_file)
+    expect(note).to_contain_text("different file")
+    expect(button).to_have_text("Return to application document")
+    page.click("#downloadBtn")
+    expect(page.locator("#toastHost")).to_contain_text("Exported")
+    type_in_editor(app, "Theirs ")
+    page.wait_for_function("""async () =>
+      (await document.querySelector('#previewHost iframe').contentWindow.wordcraftState()).dirty""")
+    page.click("#acceptAllChangesBtn")
+    expect(page.locator("#toastHost")).to_contain_text("different file was opened")
+    app.accept = False
+    with page.expect_event("dialog"):
+        button.click()
+    expect(note).to_contain_text("different file")
+    assert len(app.dialogs) == 1, app.dialogs
+    app.accept = True
+    button.click()
+    expect(note).to_contain_text("save automatically")
+    expect(button).to_be_hidden()
+    assert page.evaluate(drafts) == saved
+    type_in_editor(app, "Ours again ")
+    expect(note).to_contain_text("Edits saved")
+    assert page.evaluate(drafts) != saved
+    page.evaluate(open_file)
+    expect(note).to_contain_text("different file")
+    button.click()
+    expect(note).to_contain_text("save automatically")
+    assert len(app.dialogs) == 2, app.dialogs
+
+
+def test_late_editor_load_is_undone(app):
+    """In the real editor, a document that loads after its time limit does not replace the selected one."""
+    app.context.add_init_script("""
+      const later = window.setTimeout;
+      window.setTimeout = (run, ms, ...rest) => later.call(window, run, ms === 30000 ? 1500 : ms, ...rest);""")
+    note, button = open_editor(app)
+    page = app.page
+    # Hold the next load past its time limit, as a hidden tab can, then let it finish.
+    page.evaluate("""() => {
+      const frame = document.querySelector('#previewHost iframe').contentWindow;
+      const load = frame.wordcraftLoad;
+      window.__loads = [];
+      frame.wordcraftLoad = async (name, bytes) => {
+        window.__loads.push(name);
+        if (window.__loads.length === 1) await new Promise(resolve => { window.__resume = resolve; });
+        return load(name, bytes);
+      };
+    }""")
+    page.locator(".job-item-main", has_text="Second").click()
+    expect(page.locator("#previewStatus")).to_contain_text("switch documents")
+    expect(page.locator("#selectedJobTitle")).to_contain_text("Example")
+    page.evaluate("window.__resume()")
+    page.wait_for_function("window.__loads.length === 2")
+    expect(note).to_contain_text("save automatically")
+    expect(button).to_be_hidden()
+    type_in_editor(app, "Still the first job ")
+    expect(note).to_contain_text("Edits saved")
+    keys = page.evaluate("""async () => {
+      const {createDocumentStore} = await import('/document-store.js');
+      const store = await createDocumentStore();
+      const found = await Promise.all(['a', 'b'].map(id => store.getDraft(`wordcraft:draft:${id}:result`)));
+      store.close();
+      return found.map(Boolean);
+    }""")
+    assert keys == [True, False], keys
+
+
+test_late_editor_load_is_undone.options = {"second": "done"}
 
 
 def main():

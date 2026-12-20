@@ -1019,6 +1019,26 @@ button:disabled {
   justify-content: center;
 }
 
+.support-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  height: 60px;
+  padding: 0 24px;
+  border-radius: 12px;
+  background: #ffdd00;
+  color: #000;
+  font-size: 22px;
+  font-weight: 700;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.support-link:focus-visible {
+  outline: 3px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
 /* Anchored bottom-left so it never collides with Quill's dock (bottom-right). */
 .onboarding-modal {
   position: fixed;

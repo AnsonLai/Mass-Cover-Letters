@@ -1,9 +1,12 @@
+import { importModule, withTimeLimit } from './time-limit.js?v=audit-3';
+
 // Loaded only when someone adds a PDF. Other users download nothing extra.
 const PDFJS = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/5.4.149/';
+const STALLED = 'the PDF reader stopped responding, so check your connection and try again';
 let library = null;
 
 function loadLibrary() {
-  library ??= import(`${PDFJS}pdf.min.mjs`).then(pdfjs => {
+  library ??= importModule(`${PDFJS}pdf.min.mjs`).then(pdfjs => {
     pdfjs.GlobalWorkerOptions.workerSrc = `${PDFJS}pdf.worker.min.mjs`;
     return pdfjs;
   }).catch(error => {
@@ -54,16 +57,19 @@ export async function readPdfText(blob, load = loadLibrary) {
     isEvalSupported: false, cMapUrl: `${PDFJS}cmaps/`, cMapPacked: true, verbosity: 0
   });
   try {
-    const pdf = await task.promise;
+    // Opening waits for the reader's worker file, which can also stall.
+    const pdf = await withTimeLimit(task.promise, STALLED);
     const pages = [];
     for (let number = 1; number <= pdf.numPages; number += 1) {
-      const page = await pdf.getPage(number);
-      pages.push(pageText((await page.getTextContent()).items));
+      const page = await withTimeLimit(pdf.getPage(number), STALLED);
+      pages.push(pageText((await withTimeLimit(page.getTextContent(), STALLED)).items));
     }
     return pages.filter(Boolean).join('\n\n');
   } catch (error) {
+    if (error?.message === STALLED) throw error;
     throw new Error(error?.name === 'PasswordException' ? 'it is password-protected' : 'the PDF could not be opened');
   } finally {
-    await task.destroy();
+    // A stalled worker may never confirm that it stopped, so do not wait for it.
+    Promise.resolve(task.destroy()).catch(() => {});
   }
 }

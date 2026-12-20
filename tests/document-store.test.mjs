@@ -49,3 +49,15 @@ test('a stale session commit cannot overwrite documents and concurrent increment
   await Promise.all(Array.from({ length: 10 }, () => store.atomicUpdate({ increment: ['epoch'] })));
   assert.equal(await store.getJson('epoch'), 10);
 });
+
+test('a check can test a whole record and say why it failed', async () => {
+  const store = await createDocumentStore();
+  const write = () => store.atomicUpdate({
+    checks: [{ key: 'session-test', reason: 'owner', test: value => value?.jobs?.length === 1 }], json: [['draft-test', 'text']]
+  });
+  await assert.rejects(write(), error => error.name === 'ConflictError' && error.reason === 'owner');
+  assert.equal(await store.getJson('draft-test'), null);
+  await store.putJson('session-test', { jobs: [{}] });
+  await write();
+  assert.equal(await store.getJson('draft-test'), 'text');
+});
