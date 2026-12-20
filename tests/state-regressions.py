@@ -1355,6 +1355,61 @@ def test_late_editor_load_is_undone(app):
 test_late_editor_load_is_undone.options = {"second": "done"}
 
 
+def test_failed_editor_close_keeps_the_document(app):
+    """In the real editor, a document that cannot be closed for Questions stays shown, with its error."""
+    note, _ = open_editor(app)
+    page = app.page
+    page.evaluate("""() => {
+      const element = document.querySelector('#previewHost iframe');
+      const frame = element.contentWindow;
+      const state = frame.wordcraftState;
+      window.__lockedCalls = 0;
+      frame.wordcraftState = (...args) => {
+        // The save before switching asks first, then closing asks. Both run while the editor is locked.
+        if (element.inert && ++window.__lockedCalls === 2) return Promise.reject(new Error('The editor stopped responding'));
+        return state(...args);
+      };
+    }""")
+    page.click("#previewQuestionsBtn")
+    expect(page.locator("#previewStatus")).to_contain_text("Couldn’t switch documents")
+    expect(page.locator("#previewStatus")).to_contain_text("The editor stopped responding")
+    expect(page.locator("#previewCoverLetterBtn")).to_have_attribute("aria-pressed", "true")
+    expect(page.locator("#previewHost iframe")).to_be_visible()
+    expect(page.locator(DRAFT)).to_be_hidden()
+    type_in_editor(app, "Still open ")
+    expect(note).to_contain_text("Edits saved")
+    app.questions()
+
+
+def test_selection_during_a_document_change_explains(app):
+    """Choosing a job or tab while a document is being saved says to wait, and changes nothing."""
+    app.open()
+    page = app.page
+    page.evaluate("""() => {
+      const read = Blob.prototype.arrayBuffer;
+      const held = new Promise(resolve => { window.__release = resolve; });
+      File.prototype.arrayBuffer = async function() { await held; return read.call(this); };
+    }""")
+    page.set_input_files("#baseFileInput", str(suite.ROOT / "tests/fixtures/wordcraft-export-b.docx"))
+    expect(page.locator("#runSelectedBtn")).to_be_disabled()
+    wait = "Wait for the current document action to finish, then try again."
+    page.locator(".job-item-main", has_text="Second").click()
+    expect(page.locator("#toastHost")).to_have_text(wait)
+    expect(page.locator("#selectedJobTitle")).to_contain_text("Example")
+    page.evaluate("document.querySelector('#toastHost').textContent = ''")
+    page.click("#previewQuestionsBtn")
+    expect(page.locator("#toastHost")).to_have_text(wait)
+    expect(page.locator("#previewQuestionsBtn")).to_have_attribute("aria-pressed", "false")
+    page.evaluate("window.__release()")
+    expect(page.locator("#baseFileMeta")).to_contain_text("wordcraft-export-b.docx")
+    expect(page.locator("#runSelectedBtn")).to_be_enabled()
+    app.select("Second")
+    app.questions()
+
+
+test_selection_during_a_document_change_explains.options = {"second": "done"}
+
+
 def main():
     tests = [value for name, value in globals().items() if name.startswith("test_")]
     entries = [entry for entry in ENTRIES if entry in sys.argv] or ENTRIES

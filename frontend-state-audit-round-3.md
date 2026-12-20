@@ -2,7 +2,7 @@
 
 Audited at commit `260ce72` on 2026-12-19, after the fixes from the [Experience Bank audit](frontend-state-audit-experience-bank.md) were merged. It covers the whole app, with most attention on code added since then: editing saved answers, PDF support, duplicate checks and answers that wait for document changes.
 
-**Status:** findings 1 to 12 are fixed. See [Fixes completed](#fixes-completed). The [smaller issues](#smaller-issues) are fixed too. The findings, tables and line links describe the audited commit, before the fixes.
+**Status:** findings 1 to 12 are fixed. See [Fixes completed](#fixes-completed). The [smaller issues](#smaller-issues) and two [later fixes](#later-fixes) are fixed too. The findings, tables and line links describe the audited commit, before the fixes.
 
 **How findings were checked.** "Reproduced" means it happened in headless Chrome on `index.html`, with synthetic documents, mocked Gemini and an isolated profile. `wordcraft-demo.html` loads the same code but was not run. "By reading" means the code path is clear but was not run. Unlike last time, the real WordCraft editor was loaded and typed into for findings 4 and 11.
 
@@ -165,6 +165,15 @@ All fixed. Each test is in `tests/state-regressions.py`, fails on the audited co
 | The version link did not wait for answers being drafted. | It waits, as it does for generation. | `test_version_link_waits_for_answers` |
 | A different file opened inside WordCraft was not reported, and blocked export. | The editor says the file is not saved here and offers "Return to application document". It asks before discarding unsaved changes. A file without unsaved changes no longer blocks export. | `test_other_file_in_editor_can_be_left` (real editor), `tests/wordcraft-session.test.mjs` |
 | A document that loaded after its time limit replaced the selected one. | The editor stays locked until the late load finishes, then puts the selected document back. | `test_late_editor_load_is_undone` (real editor) |
+
+## Later fixes
+
+Two issues from the state machine tables were fixed after the editor upgrade. Each test fails before the fix and passes on both entry pages.
+
+| Issue found | Change | Regression check |
+| --- | --- | --- |
+| If the editor could not close its document when Questions opened, the error went unhandled and the document stayed open behind the Questions panel. | The app returns to that document and says "Couldn’t switch documents. Your edits remain open", as it already did when switching jobs. | `test_failed_editor_close_keeps_the_document` (real editor) |
+| Choosing a job or tab during a document change did nothing and said nothing. | A message says to wait for the document action to finish, then try again. | `test_selection_during_a_document_change_explains` |
 
 ## Fixes completed
 

@@ -2193,15 +2193,36 @@ async function renderSelectedPreview(refs) {
   drawing.catch(error => console.warn('[Preview]', error));
 }
 
+// The editor keeps its document open when it cannot let go of it, for example because
+// the last edits could not be saved. Show that document again instead of hiding it.
+async function returnToOpenDocument(refs, editorModule, error) {
+  const active = editorModule?.getActiveWordcraftBinding(refs.previewHost);
+  if (!active) return false;
+  state.selectedJobId = state.jobs.some(job => job.id === active.jobId) ? active.jobId : null;
+  state.previewType = active.previewType;
+  renderUi(refs);
+  setPreviewStatus(refs, `Couldn’t switch documents. Your edits remain open: ${error?.message || String(error)}`, 'error');
+  await persistSessionState();
+  return true;
+}
+
 async function drawSelectedPreview(refs) {
   const previewVersion = ++selectedPreviewVersion;
   const selectedJob = getSelectedJob();
   const previewType = state.previewType;
   if (previewType === 'questions') {
     if (usesWordcraftPreview && wordcraftPreviewModule) {
+      const isCurrent = () => previewVersion === selectedPreviewVersion;
       await queueWordcraftPreview(async () => {
-        const editor = await wordcraftPreviewModule;
-        await editor.clearWordcraftPreview(refs.previewHost, () => previewVersion === selectedPreviewVersion);
+        let editorModule;
+        try {
+          editorModule = await wordcraftPreviewModule;
+          await editorModule.clearWordcraftPreview(refs.previewHost, isCurrent);
+        } catch (error) {
+          if (!isCurrent()) return;
+          console.warn('[WordCraft close]', error);
+          await returnToOpenDocument(refs, editorModule, error);
+        }
       });
     }
     return;
@@ -2248,15 +2269,7 @@ async function drawSelectedPreview(refs) {
           }
         } catch (error) {
           if (!isCurrent()) return;
-          const active = editorModule?.getActiveWordcraftBinding(host);
-          if (active) {
-            state.selectedJobId = state.jobs.some(job => job.id === active.jobId) ? active.jobId : null;
-            state.previewType = active.previewType;
-            renderUi(refs);
-            setPreviewStatus(refs, `Couldn’t switch documents. Your edits remain open: ${error?.message || String(error)}`, 'error');
-            await persistSessionState();
-            return;
-          }
+          if (await returnToOpenDocument(refs, editorModule, error)) return;
           await editorModule?.clearWordcraftPreview(host, isCurrent);
           if (!isCurrent()) return;
           applyDocumentEditingMode(false);
@@ -3355,7 +3368,11 @@ async function runDocumentMutation(refs, operation) {
 }
 
 async function selectPreview(refs, jobId, previewType) {
-  if (pendingDocumentMutations) return false;
+  if (pendingDocumentMutations) {
+    // A toast leaves the document action's own status and the progress strip in place.
+    showToast(refs, 'Wait for the current document action to finish, then try again.', 'warn', 3600);
+    return false;
+  }
   const request = ++selectionRequest;
   if (!await flushEditorBeforeAction(refs, { allowCleanExternal: true })) return false;
   if (request !== selectionRequest || (jobId && !state.jobs.some(job => job.id === jobId))) return false;
